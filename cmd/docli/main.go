@@ -619,7 +619,7 @@ func addConvertOptionFlags(cmd *cobra.Command) *convertOptFlags {
 	cmd.Flags().StringVar(&f.ocrLang, "ocr-lang", "", "comma-separated OCR languages, e.g. 'en,de'")
 	cmd.Flags().StringVar(&f.tableMode, "table-mode", "", "table mode: fast or accurate (server default if empty)")
 	cmd.Flags().StringVar(&f.pages, "pages", "", "page range, e.g. '1-10' or '3'")
-	cmd.Flags().StringVar(&f.imageExportMode, "image-export-mode", "", "image export mode for image-capable outputs: placeholder, embedded, referenced (server default if empty)")
+	cmd.Flags().StringVar(&f.imageExportMode, "image-export-mode", "placeholder", "image export mode for image-capable outputs: placeholder, embedded, referenced")
 	cmd.Flags().BoolVar(&f.abortOnError, "abort-on-error", false, "abort the conversion on the first error")
 	cmd.Flags().Float64Var(&f.docTimeout, "document-timeout", 0, "per-document timeout in seconds (server default if unset)")
 	cmd.Flags().BoolVar(&f.doTables, "tables", true, "extract table structure")
