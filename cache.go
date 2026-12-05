@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"sync"
 	"time"
 
 	"github.com/klauspost/compress/zstd"
@@ -83,16 +84,20 @@ func DefaultCacheDir() (string, error) {
 }
 
 // FileCache stores ConvertResponse payloads as zstd-compressed JSON in
-// <Root>/<Version>/<key>.json.zst. Version is intended to be a short stable
-// hash of the server's /version output, so that a new server release produces
-// a fresh namespace without invalidating older ones — useful for diffing or
-// pruning by version.
+// <Root>/<Version>/<key>.json.zst. Version is intended to be the namespace
+// returned by ServerVersion, so that each server, and each release of it,
+// gets its own namespace without invalidating older ones — useful for
+// diffing or pruning by version.
 type FileCache struct {
 	Root    string
 	Version string
+	// MaxAge, when positive, makes Get ignore entries written longer ago
+	// than this. Zero keeps entries forever.
+	MaxAge time.Duration
 }
 
 // NewFileCache prepares the namespace directory and returns a FileCache.
+// Directories it creates are private to the user (mode 0700).
 func NewFileCache(root, version string) (*FileCache, error) {
 	if root == "" {
 		return nil, fmt.Errorf("doclingclient: cache root is empty")
@@ -101,7 +106,7 @@ func NewFileCache(root, version string) (*FileCache, error) {
 		version = "unknown"
 	}
 	dir := filepath.Join(root, version)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("doclingclient: cache: %w", err)
 	}
 	return &FileCache{Root: root, Version: version}, nil
@@ -114,7 +119,8 @@ func (c *FileCache) path(key string) string {
 	return filepath.Join(c.Dir(), key+".json.zst")
 }
 
-// Get returns the cached ConvertResponse for key, if any.
+// Get returns the cached ConvertResponse for key, if any. With MaxAge set,
+// an entry older than MaxAge counts as missing.
 func (c *FileCache) Get(key string) (*ConvertResponse, bool, error) {
 	f, err := os.Open(c.path(key))
 	if errors.Is(err, os.ErrNotExist) {
@@ -124,6 +130,16 @@ func (c *FileCache) Get(key string) (*ConvertResponse, bool, error) {
 		return nil, false, err
 	}
 	defer f.Close()
+
+	if c.MaxAge > 0 {
+		fi, err := f.Stat()
+		if err != nil {
+			return nil, false, err
+		}
+		if time.Since(fi.ModTime()) > c.MaxAge {
+			return nil, false, nil
+		}
+	}
 
 	dec, err := zstd.NewReader(f)
 	if err != nil {
@@ -169,43 +185,117 @@ func (c *FileCache) Put(key string, resp *ConvertResponse) error {
 		_ = os.Remove(tmpName)
 		return err
 	}
-	return os.Rename(tmpName, final)
+	if err := os.Rename(tmpName, final); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return nil
 }
+
+// writeFileAtomic writes data to path through a temporary file and a rename,
+// so a concurrent reader sees the old file or the new one, never a partial
+// one. The file gets mode 0600.
+func writeFileAtomic(path string, data []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return nil
+}
+
+// cacheLayout is mixed into every namespace ServerVersion returns. Bump it
+// whenever CacheKey or the stored entry format changes, so entries written
+// under the old scheme are never read under the new one.
+const cacheLayout = "v1"
 
 // versionTTL bounds how long a cached /version result is reused before being
 // refreshed. Long enough to make CLI invocations cheap, short enough to pick
 // up a new server release within a day.
 const versionTTL = 24 * time.Hour
 
-const versionFileName = "server_version.json"
-
 type cachedVersion struct {
 	FetchedAt time.Time      `json:"fetched_at"`
+	ServerURL string         `json:"server_url"`
 	Version   map[string]any `json:"version"`
 }
 
-// ServerVersion returns the docling-serve /version payload and a short stable
-// hash of it suitable as a cache namespace. The /version result itself is
-// cached on disk at <cacheDir>/server_version.json for up to 24 h to avoid
-// an extra round trip on every invocation.
+// versionLocks holds a one-slot semaphore per version file, so concurrent
+// ServerVersion calls for the same server make a single /version request.
+var versionLocks sync.Map // path → chan struct{}
+
+// ServerVersion returns the docling-serve /version payload and a short hash
+// to use as the FileCache namespace. The namespace covers the server URL
+// (c.BaseURL), its /version output and the cache layout, so two servers
+// never share cached results and a server upgrade starts a fresh namespace.
+//
+// When cacheDir is set, the /version result is kept in
+// <cacheDir>/server_version-<hash of server URL>.json for up to 24 h, to
+// save a round trip per call; concurrent calls for one server share a
+// single request. If the result was fetched but could not be saved,
+// ServerVersion returns it together with the error.
 func ServerVersion(ctx context.Context, c *Client, cacheDir string) (map[string]any, string, error) {
-	if cacheDir != "" {
-		if v, ok := readCachedVersion(cacheDir); ok {
-			return v, versionHash(v), nil
+	if cacheDir == "" {
+		v, err := c.Version(ctx)
+		if err != nil {
+			return nil, "", err
 		}
+		return v, cacheNamespace(c.BaseURL, v), nil
+	}
+
+	path := versionFilePath(cacheDir, c.BaseURL)
+	l, _ := versionLocks.LoadOrStore(path, make(chan struct{}, 1))
+	sem := l.(chan struct{})
+	select {
+	case sem <- struct{}{}:
+		defer func() { <-sem }()
+	case <-ctx.Done():
+		return nil, "", ctx.Err()
+	}
+
+	if v, ok := readCachedVersion(path, c.BaseURL); ok {
+		return v, cacheNamespace(c.BaseURL, v), nil
 	}
 	v, err := c.Version(ctx)
 	if err != nil {
 		return nil, "", err
 	}
-	if cacheDir != "" {
-		writeCachedVersion(cacheDir, v)
+	ns := cacheNamespace(c.BaseURL, v)
+	if err := writeCachedVersion(path, c.BaseURL, v); err != nil {
+		return v, ns, fmt.Errorf("doclingclient: saving server version: %w", err)
 	}
-	return v, versionHash(v), nil
+	return v, ns, nil
 }
 
-func readCachedVersion(cacheDir string) (map[string]any, bool) {
-	b, err := os.ReadFile(filepath.Join(cacheDir, versionFileName))
+// versionFilePath returns where the /version result of serverURL is cached.
+func versionFilePath(cacheDir, serverURL string) string {
+	sum := sha256.Sum256([]byte(serverURL))
+	return filepath.Join(cacheDir, "server_version-"+hex.EncodeToString(sum[:])[:12]+".json")
+}
+
+// cacheNamespace derives the FileCache namespace for a server and its
+// /version output.
+func cacheNamespace(serverURL string, v map[string]any) string {
+	h := sha256.New()
+	fmt.Fprintf(h, "%s\x00%s\x00%s", cacheLayout, serverURL, versionHash(v))
+	return hex.EncodeToString(h.Sum(nil))[:12]
+}
+
+func readCachedVersion(path, serverURL string) (map[string]any, bool) {
+	b, err := os.ReadFile(path)
 	if err != nil {
 		return nil, false
 	}
@@ -213,21 +303,24 @@ func readCachedVersion(cacheDir string) (map[string]any, bool) {
 	if err := json.Unmarshal(b, &cv); err != nil {
 		return nil, false
 	}
-	if time.Since(cv.FetchedAt) > versionTTL {
+	if cv.ServerURL != serverURL || cv.Version == nil {
+		return nil, false
+	}
+	if age := time.Since(cv.FetchedAt); age < 0 || age > versionTTL {
 		return nil, false
 	}
 	return cv.Version, true
 }
 
-func writeCachedVersion(cacheDir string, v map[string]any) {
-	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
-		return
+func writeCachedVersion(path, serverURL string, v map[string]any) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
 	}
-	b, err := json.Marshal(cachedVersion{FetchedAt: time.Now(), Version: v})
+	b, err := json.Marshal(cachedVersion{FetchedAt: time.Now(), ServerURL: serverURL, Version: v})
 	if err != nil {
-		return
+		return err
 	}
-	_ = os.WriteFile(filepath.Join(cacheDir, versionFileName), b, 0o644)
+	return writeFileAtomic(path, b)
 }
 
 // versionHash produces a deterministic short hex digest of a version map.
@@ -260,5 +353,5 @@ func (c *FileCache) WriteVersionInfo(v map[string]any) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(c.Dir(), "server_info.json"), b, 0o644)
+	return writeFileAtomic(filepath.Join(c.Dir(), "server_info.json"), b)
 }

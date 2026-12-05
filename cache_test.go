@@ -1,10 +1,17 @@
 package doclingclient
 
 import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestCacheKey_Deterministic(t *testing.T) {
@@ -194,6 +201,233 @@ func TestVersionHash_Deterministic(t *testing.T) {
 	v3 := map[string]any{"a": 2, "b": "x"}
 	if versionHash(v3) == h1 {
 		t.Error("versionHash collided across distinct inputs")
+	}
+}
+
+// The cache key and namespace formats are a contract with entries already on
+// disk. If one of these golden values changes, bump cacheLayout (so old
+// entries are not misread) and update the value here.
+func TestCacheKey_Golden(t *testing.T) {
+	got := CacheKey(
+		[]Source{NewHTTPSource("https://example.org/a.pdf")},
+		ConvertOptions{ToFormats: []OutputFormat{FormatMD}, DoOCR: Ptr(true), PageRange: []int{1, 3}},
+	)
+	if want := "5a7b569b472e892a509ae6eb5ac1fa0e8a041210c0d463a2b2105517f422a14a"; got != want {
+		t.Errorf("CacheKey = %s, want %s (bump cacheLayout if this change is intended)", got, want)
+	}
+}
+
+func TestCacheNamespace_Golden(t *testing.T) {
+	got := cacheNamespace("http://localhost:5001", map[string]any{"docling-serve": "1.0.0"})
+	if want := "a62337ffe579"; got != want {
+		t.Errorf("cacheNamespace = %s, want %s (bump cacheLayout if this change is intended)", got, want)
+	}
+}
+
+// versionServer serves /version with the given payload and counts requests.
+func versionServer(t *testing.T, payload string, delay time.Duration) (*httptest.Server, *atomic.Int32) {
+	t.Helper()
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/version" {
+			t.Errorf("unexpected request %s", r.URL.Path)
+		}
+		hits.Add(1)
+		time.Sleep(delay)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(payload))
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &hits
+}
+
+func TestServerVersion_CachedPerServer(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+	srvA, hitsA := versionServer(t, `{"docling-serve":"1.0.0"}`, 0)
+	srvB, hitsB := versionServer(t, `{"docling-serve":"2.0.0"}`, 0)
+
+	vA, nsA, err := ServerVersion(ctx, New(srvA.URL), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vA2, nsA2, err := ServerVersion(ctx, New(srvA.URL), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hitsA.Load() != 1 {
+		t.Errorf("server A /version requests = %d, want 1 (second call should read the file)", hitsA.Load())
+	}
+	if nsA != nsA2 || vA["docling-serve"] != "1.0.0" || vA2["docling-serve"] != "1.0.0" {
+		t.Errorf("A: ns %s/%s, versions %v/%v", nsA, nsA2, vA, vA2)
+	}
+
+	// Server B must get its own version and namespace, not A's cached one.
+	vB, nsB, err := ServerVersion(ctx, New(srvB.URL), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hitsB.Load() != 1 || vB["docling-serve"] != "2.0.0" {
+		t.Errorf("B: hits = %d, version = %v", hitsB.Load(), vB)
+	}
+	if nsB == nsA {
+		t.Error("servers A and B share a namespace")
+	}
+
+	files, _ := filepath.Glob(filepath.Join(dir, "server_version-*.json"))
+	if len(files) != 2 {
+		t.Errorf("version files = %v, want one per server", files)
+	}
+	if tmp, _ := filepath.Glob(filepath.Join(dir, ".tmp-*")); len(tmp) != 0 {
+		t.Errorf("leftover temp files: %v", tmp)
+	}
+}
+
+func TestServerVersion_SameVersionDifferentServers(t *testing.T) {
+	ctx := context.Background()
+	srvA, _ := versionServer(t, `{"docling-serve":"1.0.0"}`, 0)
+	srvB, _ := versionServer(t, `{"docling-serve":"1.0.0"}`, 0)
+	_, nsA, err := ServerVersion(ctx, New(srvA.URL), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, nsB, err := ServerVersion(ctx, New(srvB.URL), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if nsA == nsB {
+		t.Error("two servers reporting the same /version share a namespace")
+	}
+}
+
+func TestServerVersion_RefetchesStaleOrBrokenFile(t *testing.T) {
+	srv, hits := versionServer(t, `{"docling-serve":"1.0.0"}`, 0)
+	c := New(srv.URL)
+	path := versionFilePath("", c.BaseURL) // just the file name
+	stale, _ := json.Marshal(cachedVersion{
+		FetchedAt: time.Now().Add(-versionTTL - time.Hour),
+		ServerURL: c.BaseURL,
+		Version:   map[string]any{"docling-serve": "0.9.0"},
+	})
+	otherServer, _ := json.Marshal(cachedVersion{
+		FetchedAt: time.Now(),
+		ServerURL: "http://elsewhere:5001",
+		Version:   map[string]any{"docling-serve": "0.9.0"},
+	})
+	cases := map[string][]byte{
+		"stale":        stale,
+		"broken":       []byte("{not json"),
+		"other server": otherServer,
+	}
+	for name, content := range cases {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, path), content, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			before := hits.Load()
+			v, _, err := ServerVersion(context.Background(), c, dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if hits.Load() != before+1 || v["docling-serve"] != "1.0.0" {
+				t.Errorf("hits +%d, version %v; want a fresh fetch", hits.Load()-before, v)
+			}
+		})
+	}
+}
+
+func TestServerVersion_ConcurrentCallsShareOneFetch(t *testing.T) {
+	srv, hits := versionServer(t, `{"docling-serve":"1.0.0"}`, 50*time.Millisecond)
+	dir := t.TempDir()
+	c := New(srv.URL)
+
+	var wg sync.WaitGroup
+	namespaces := make([]string, 20)
+	for i := range namespaces {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, ns, err := ServerVersion(context.Background(), c, dir)
+			if err != nil {
+				t.Error(err)
+			}
+			namespaces[i] = ns
+		}()
+	}
+	wg.Wait()
+	if n := hits.Load(); n != 1 {
+		t.Errorf("/version requests = %d, want 1", n)
+	}
+	for _, ns := range namespaces {
+		if ns != namespaces[0] {
+			t.Fatalf("namespaces differ: %v", namespaces)
+		}
+	}
+}
+
+func TestServerVersion_ReturnsSaveError(t *testing.T) {
+	srv, _ := versionServer(t, `{"docling-serve":"1.0.0"}`, 0)
+	notADir := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(notADir, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	v, ns, err := ServerVersion(context.Background(), New(srv.URL), notADir)
+	if err == nil {
+		t.Fatal("expected an error saving the version")
+	}
+	if v["docling-serve"] != "1.0.0" || ns == "" {
+		t.Errorf("version and namespace should still be returned: %v %q", v, ns)
+	}
+}
+
+func TestServerVersion_FetchError(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	defer srv.Close()
+	v, ns, err := ServerVersion(context.Background(), New(srv.URL), t.TempDir())
+	if !IsNotFound(err) || v != nil || ns != "" {
+		t.Errorf("got %v, %q, %v; want a 404 and no result", v, ns, err)
+	}
+}
+
+func TestFileCache_MaxAge(t *testing.T) {
+	fc, err := NewFileCache(t.TempDir(), "v")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fc.Put("k", &ConvertResponse{Status: StatusSuccess}); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-2 * time.Hour)
+	if err := os.Chtimes(fc.path("k"), old, old); err != nil {
+		t.Fatal(err)
+	}
+	for maxAge, wantHit := range map[time.Duration]bool{0: true, time.Hour: false, 3 * time.Hour: true} {
+		fc.MaxAge = maxAge
+		_, ok, err := fc.Get("k")
+		if err != nil || ok != wantHit {
+			t.Errorf("MaxAge %v: hit = %v, err = %v; want hit = %v", maxAge, ok, err, wantHit)
+		}
+	}
+}
+
+func TestNewFileCache_PrivateDirs(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no Unix permissions")
+	}
+	root := filepath.Join(t.TempDir(), "cache")
+	fc, err := NewFileCache(root, "ns")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{root, fc.Dir()} {
+		fi, err := os.Stat(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if perm := fi.Mode().Perm(); perm != 0o700 {
+			t.Errorf("%s: mode %o, want 700", dir, perm)
+		}
 	}
 }
 

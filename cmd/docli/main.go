@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/miku/doclingclient"
 	"github.com/spf13/cobra"
@@ -84,8 +85,7 @@ func newConvertCmd(g *globalOpts) *cobra.Command {
 		status       bool
 		statusFormat string
 		outputDir    string
-		cacheDir     string
-		noCache      bool
+		cache        cacheSettings
 	)
 	cmd := &cobra.Command{
 		Use:   "convert <url-or-path>",
@@ -103,8 +103,10 @@ Output destinations:
     <source-basename>.<ext> into <dir> and stdout stays silent.
 
 Results are cached on disk by default, keyed by source content and every
-option that affects output. Use --status to see whether a run was served
-fresh or from cache, and --status-format json for ad-hoc post-processing.`,
+option that affects output, per server. Failed conversions are not cached.
+A URL's content may change, so use --max-age to bound how old a cached
+result may be. Use --status to see whether a run was served fresh or from
+cache, and --status-format json for ad-hoc post-processing.`,
 		Args:    cobra.ExactArgs(1),
 		Example: "  docli convert https://arxiv.org/pdf/2206.01062 > paper.md\n  docli convert --to json paper.pdf > paper.json\n  docli convert --to md,json,html --output ./out paper.pdf",
 	}
@@ -113,8 +115,9 @@ fresh or from cache, and --status-format json for ad-hoc post-processing.`,
 	convertFlags := addConvertOptionFlags(cmd)
 	cmd.Flags().BoolVar(&status, "status", false, "print status and processing time to stderr")
 	cmd.Flags().StringVar(&statusFormat, "status-format", "text", "format for --status output: text or json")
-	cmd.Flags().StringVar(&cacheDir, "cache-dir", envOr("DOCLING_CACHE_DIR", ""), "cache directory (env DOCLING_CACHE_DIR, default XDG cache)")
-	cmd.Flags().BoolVar(&noCache, "no-cache", false, "disable the on-disk result cache")
+	cmd.Flags().StringVar(&cache.dir, "cache-dir", envOr("DOCLING_CACHE_DIR", ""), "cache directory (env DOCLING_CACHE_DIR, default XDG cache)")
+	cmd.Flags().BoolVar(&cache.off, "no-cache", false, "disable the on-disk result cache")
+	cmd.Flags().DurationVar(&cache.maxAge, "max-age", 0, "ignore cached results older than this, e.g. 24h or 720h (0 = no limit)")
 
 	cmd.RunE = func(cmd *cobra.Command, args []string) error {
 		if len(toFormats) == 0 {
@@ -136,7 +139,10 @@ fresh or from cache, and --status-format json for ad-hoc post-processing.`,
 		opts.ToFormats = parsedTo
 
 		client := newClient(g)
-		resp, cached, err := runConvertCached(cmd.Context(), client, args[0], opts, cacheDir, noCache)
+		if cache.maxAge < 0 {
+			return fmt.Errorf("invalid --max-age %s: must not be negative", cache.maxAge)
+		}
+		resp, cached, err := runConvertCached(cmd.Context(), client, args[0], opts, cache)
 		if err != nil {
 			return err
 		}
@@ -335,20 +341,28 @@ func runConvert(ctx context.Context, c *doclingclient.Client, input string, opts
 	return c.ConvertPath(ctx, input, opts)
 }
 
+// cacheSettings holds the convert command's cache flags.
+type cacheSettings struct {
+	dir    string        // --cache-dir; empty means the XDG default
+	off    bool          // --no-cache
+	maxAge time.Duration // --max-age; zero means no limit
+}
+
 // runConvertCached wraps runConvert with an on-disk cache keyed by input
-// fingerprint and namespaced by server version. Returns whether the result
-// was served from cache.
+// fingerprint and namespaced by server URL and version. Returns whether the
+// result was served from cache. Only successful (or partially successful)
+// conversions are stored, so a failed one is retried on the next run.
 //
 // On any cache-related error (resolving cache dir, fetching server version,
 // reading or writing the entry) it falls back to a live conversion rather
 // than failing — the cache is an optimisation, not a source of truth.
-func runConvertCached(ctx context.Context, c *doclingclient.Client, input string, opts doclingclient.ConvertOptions, cacheDir string, noCache bool) (*doclingclient.ConvertResponse, bool, error) {
-	if noCache {
+func runConvertCached(ctx context.Context, c *doclingclient.Client, input string, opts doclingclient.ConvertOptions, cs cacheSettings) (*doclingclient.ConvertResponse, bool, error) {
+	if cs.off {
 		resp, err := runConvert(ctx, c, input, opts)
 		return resp, false, err
 	}
 
-	dir := cacheDir
+	dir := cs.dir
 	if dir == "" {
 		var err error
 		if dir, err = doclingclient.DefaultCacheDir(); err != nil {
@@ -358,19 +372,24 @@ func runConvertCached(ctx context.Context, c *doclingclient.Client, input string
 		}
 	}
 
-	version, versionKey, err := doclingclient.ServerVersion(ctx, c, dir)
-	if err != nil {
+	version, namespace, err := doclingclient.ServerVersion(ctx, c, dir)
+	if err != nil && namespace == "" {
 		fmt.Fprintf(os.Stderr, "docli: cache disabled (no server version): %v\n", err)
 		resp, err := runConvert(ctx, c, input, opts)
 		return resp, false, err
 	}
+	if err != nil {
+		// The version is known but could not be saved; the cache still works.
+		fmt.Fprintf(os.Stderr, "docli: %v\n", err)
+	}
 
-	fc, err := doclingclient.NewFileCache(dir, versionKey)
+	fc, err := doclingclient.NewFileCache(dir, namespace)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "docli: cache disabled: %v\n", err)
 		resp, err := runConvert(ctx, c, input, opts)
 		return resp, false, err
 	}
+	fc.MaxAge = cs.maxAge
 	_ = fc.WriteVersionInfo(version)
 
 	src, err := sourceForKey(input)
@@ -389,8 +408,11 @@ func runConvertCached(ctx context.Context, c *doclingclient.Client, input string
 	if err != nil {
 		return nil, false, err
 	}
-	if perr := fc.Put(key, resp); perr != nil {
-		fmt.Fprintf(os.Stderr, "docli: cache write failed: %v\n", perr)
+	switch resp.Status {
+	case doclingclient.StatusSuccess, doclingclient.StatusPartialSuccess:
+		if perr := fc.Put(key, resp); perr != nil {
+			fmt.Fprintf(os.Stderr, "docli: cache write failed: %v\n", perr)
+		}
 	}
 	return resp, false, nil
 }

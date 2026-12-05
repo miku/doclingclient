@@ -2,11 +2,17 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/miku/doclingclient"
 )
@@ -367,6 +373,117 @@ func TestParseInputFormats(t *testing.T) {
 	_, err = parseInputFormats([]string{"pdf", "docxx"})
 	if err == nil || !strings.Contains(err.Error(), `"docxx"`) || !strings.Contains(err.Error(), "xml_jats") {
 		t.Errorf("err = %v, want invalid format with list of valid ones", err)
+	}
+}
+
+// fakeServer is a docling-serve stand-in whose conversion status can be
+// changed between requests.
+type fakeServer struct {
+	*httptest.Server
+	status   atomic.Value // doclingclient.ConversionStatus
+	converts atomic.Int32
+}
+
+func newFakeServer(t *testing.T, version string) *fakeServer {
+	t.Helper()
+	fs := &fakeServer{}
+	fs.status.Store(doclingclient.StatusSuccess)
+	fs.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/version":
+			fmt.Fprintf(w, `{"docling-serve":%q}`, version)
+		case "/v1/convert/source":
+			n := fs.converts.Add(1)
+			fmt.Fprintf(w, `{"status":%q,"processing_time":1,"document":{"filename":"x.pdf","md_content":"run %d"}}`, fs.status.Load(), n)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(fs.Close)
+	return fs
+}
+
+const testURL = "https://example.org/x.pdf"
+
+func convertCached(t *testing.T, srv *fakeServer, cs cacheSettings) (*doclingclient.ConvertResponse, bool) {
+	t.Helper()
+	resp, cached, err := runConvertCached(context.Background(), doclingclient.New(srv.URL), testURL, doclingclient.ConvertOptions{}, cs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp, cached
+}
+
+func TestRunConvertCached_FailuresAreNotCached(t *testing.T) {
+	srv := newFakeServer(t, "1.0.0")
+	cs := cacheSettings{dir: t.TempDir()}
+
+	srv.status.Store(doclingclient.StatusFailure)
+	for range 2 {
+		if _, cached := convertCached(t, srv, cs); cached {
+			t.Fatal("a failure was served from cache")
+		}
+	}
+	if n := srv.converts.Load(); n != 2 {
+		t.Errorf("conversions = %d, want 2", n)
+	}
+
+	srv.status.Store(doclingclient.StatusSuccess)
+	convertCached(t, srv, cs)
+	resp, cached := convertCached(t, srv, cs)
+	if !cached || resp.Document.MarkdownContent() != "run 3" {
+		t.Errorf("cached = %v, md = %q; want the 3rd (successful) run from cache", cached, resp.Document.MarkdownContent())
+	}
+}
+
+func TestRunConvertCached_PartialSuccessIsCached(t *testing.T) {
+	srv := newFakeServer(t, "1.0.0")
+	srv.status.Store(doclingclient.StatusPartialSuccess)
+	cs := cacheSettings{dir: t.TempDir()}
+	convertCached(t, srv, cs)
+	if _, cached := convertCached(t, srv, cs); !cached {
+		t.Error("partial_success should be cached")
+	}
+}
+
+func TestRunConvertCached_MaxAge(t *testing.T) {
+	srv := newFakeServer(t, "1.0.0")
+	cs := cacheSettings{dir: t.TempDir()}
+	convertCached(t, srv, cs)
+
+	entries, _ := filepath.Glob(filepath.Join(cs.dir, "*", "*.json.zst"))
+	if len(entries) != 1 {
+		t.Fatalf("cache entries = %v, want 1", entries)
+	}
+	old := time.Now().Add(-2 * time.Hour)
+	if err := os.Chtimes(entries[0], old, old); err != nil {
+		t.Fatal(err)
+	}
+
+	cs.maxAge = 3 * time.Hour
+	if _, cached := convertCached(t, srv, cs); !cached {
+		t.Error("entry younger than --max-age should be served from cache")
+	}
+	cs.maxAge = time.Hour
+	if _, cached := convertCached(t, srv, cs); cached {
+		t.Error("entry older than --max-age should be converted again")
+	}
+	if n := srv.converts.Load(); n != 2 {
+		t.Errorf("conversions = %d, want 2", n)
+	}
+}
+
+func TestRunConvertCached_ServersDoNotShareResults(t *testing.T) {
+	dir := t.TempDir()
+	a := newFakeServer(t, "1.0.0")
+	b := newFakeServer(t, "1.0.0") // same version, different server
+	convertCached(t, a, cacheSettings{dir: dir})
+	if _, cached := convertCached(t, b, cacheSettings{dir: dir}); cached {
+		t.Error("server B was served server A's cached result")
+	}
+	if a.converts.Load() != 1 || b.converts.Load() != 1 {
+		t.Errorf("conversions A=%d B=%d, want 1 each", a.converts.Load(), b.converts.Load())
 	}
 }
 

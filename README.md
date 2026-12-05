@@ -255,6 +255,7 @@ defaults stay authoritative on bare invocations.
 | `--status-format` | `text`  | `text` or `json` (see Caching below).                                             |
 | `--cache-dir`     | (XDG)   | Override the on-disk cache directory. Env: `DOCLING_CACHE_DIR`.                   |
 | `--no-cache`      | `false` | Disable the on-disk result cache.                                                 |
+| `--max-age`       | `0`     | Ignore cached results older than this, e.g. `24h`, `720h`; `0` means no limit.    |
 
 ### `docli chunk` extras
 
@@ -286,18 +287,28 @@ Layout:
 
 ```
 ~/.cache/doclingclient/
-├── server_version.json           # /version response, refreshed every 24 h
-└── <12-char-server-hash>/
-    ├── server_info.json           # full server version map for this namespace
-    └── <input-hash>.json.zst     # zstd-compressed ConvertResponse JSON
+├── server_version-<url-hash>.json  # /version response per server URL, refreshed every 24 h
+└── <12-char-namespace>/            # one per server URL and server version
+    ├── server_info.json             # full server version map for this namespace
+    └── <input-hash>.json.zst       # zstd-compressed ConvertResponse JSON
 ```
 
 Cache key fingerprints everything that affects output: source URL or local
 file content (SHA-256), `to_formats`, OCR settings, table mode, page range,
-etc. The server-version directory namespaces cached results, so an upstream
-docling-serve upgrade naturally falls into a fresh namespace — old results
-stay around for diffing or can be pruned with `rm -rf
-~/.cache/doclingclient/<hash>/`.
+etc. Each namespace covers one server URL and its `/version` output, so two
+servers never share results, and a docling-serve upgrade naturally falls
+into a fresh namespace — old results stay around for diffing or can be
+pruned with `rm -rf ~/.cache/doclingclient/<namespace>/`.
+
+Only successful conversions (`success` or `partial_success`) are cached; a
+failed one is retried on the next run. A cached URL result does not notice
+when the document behind the URL changes: pass `--max-age` to bound how old
+a cached result may be. Cache directories are created private to the user
+(mode 0700).
+
+Upgrading from an older docli: the namespace layout changed, so results
+cached by older versions are no longer used. Their namespace directories and
+the old `server_version.json` can be deleted.
 
 Use `--status` to see whether a request was served fresh or from cache:
 
