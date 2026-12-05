@@ -5,11 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"mime"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -376,12 +378,26 @@ func TestParseInputFormats(t *testing.T) {
 	}
 }
 
-// fakeServer is a docling-serve stand-in whose conversion status can be
-// changed between requests.
+// fakeServer is a docling-serve stand-in. It answers every endpoint docli
+// uses, records the requests it receives, and lets tests change the
+// conversion status and response delay between requests.
 type fakeServer struct {
 	*httptest.Server
 	status   atomic.Value // doclingclient.ConversionStatus
+	delay    atomic.Int64 // time.Duration before answering a conversion
 	converts atomic.Int32
+
+	mu       sync.Mutex
+	requests []recordedRequest
+}
+
+// recordedRequest is what fakeServer saw of one request.
+type recordedRequest struct {
+	Method, Path string
+	Header       http.Header
+	JSON         map[string]any      // body of a JSON request
+	Form         map[string][]string // non-file fields of a multipart request
+	Files        []string            // names of uploaded files
 }
 
 func newFakeServer(t *testing.T, version string) *fakeServer {
@@ -389,13 +405,34 @@ func newFakeServer(t *testing.T, version string) *fakeServer {
 	fs := &fakeServer{}
 	fs.status.Store(doclingclient.StatusSuccess)
 	fs.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fs.record(t, r)
 		w.Header().Set("Content-Type", "application/json")
+		if strings.HasPrefix(r.URL.Path, "/v1/") {
+			select {
+			case <-time.After(time.Duration(fs.delay.Load())):
+			case <-r.Context().Done():
+				return
+			}
+		}
 		switch r.URL.Path {
+		case "/health":
+			fmt.Fprint(w, `{"status":"ok"}`)
+		case "/ready":
+			fmt.Fprint(w, `{"status":"ready"}`)
 		case "/version":
 			fmt.Fprintf(w, `{"docling-serve":%q}`, version)
-		case "/v1/convert/source":
+		case "/v1/convert/source", "/v1/convert/file":
 			n := fs.converts.Add(1)
-			fmt.Fprintf(w, `{"status":%q,"processing_time":1,"document":{"filename":"x.pdf","md_content":"run %d"}}`, fs.status.Load(), n)
+			fmt.Fprintf(w, `{"status":%q,"processing_time":1,"document":{"filename":"x.pdf",`+
+				`"md_content":"run %d","json_content":{"run":%d},"html_content":"<p>run %d</p>",`+
+				`"text_content":"run %d","doctags_content":"<doctag>run %d</doctag>"}}`,
+				fs.status.Load(), n, n, n, n, n)
+		case "/v1/chunk/hybrid/source", "/v1/chunk/hybrid/file",
+			"/v1/chunk/hierarchical/source", "/v1/chunk/hierarchical/file":
+			fmt.Fprint(w, `{"chunks":[`+
+				`{"filename":"x.pdf","chunk_index":0,"text":"first","doc_items":[]},`+
+				`{"filename":"x.pdf","chunk_index":1,"text":"second","doc_items":[]}],`+
+				`"documents":[],"processing_time":1}`)
 		default:
 			http.NotFound(w, r)
 		}
@@ -404,13 +441,56 @@ func newFakeServer(t *testing.T, version string) *fakeServer {
 	return fs
 }
 
+func (fs *fakeServer) record(t *testing.T, r *http.Request) {
+	rec := recordedRequest{Method: r.Method, Path: r.URL.Path, Header: r.Header.Clone()}
+	mediaType, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	switch mediaType {
+	case "application/json":
+		if err := json.NewDecoder(r.Body).Decode(&rec.JSON); err != nil {
+			t.Errorf("fake server: decoding JSON body: %v", err)
+		}
+	case "multipart/form-data":
+		if err := r.ParseMultipartForm(32 << 20); err != nil {
+			t.Errorf("fake server: parsing multipart body: %v", err)
+			break
+		}
+		rec.Form = r.MultipartForm.Value
+		for _, fhs := range r.MultipartForm.File {
+			for _, fh := range fhs {
+				rec.Files = append(rec.Files, fh.Filename)
+			}
+		}
+	}
+	fs.mu.Lock()
+	fs.requests = append(fs.requests, rec)
+	fs.mu.Unlock()
+}
+
+// last returns the most recent request to path.
+func (fs *fakeServer) last(t *testing.T, path string) recordedRequest {
+	t.Helper()
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	for i := len(fs.requests) - 1; i >= 0; i-- {
+		if fs.requests[i].Path == path {
+			return fs.requests[i]
+		}
+	}
+	t.Fatalf("no request to %s", path)
+	return recordedRequest{}
+}
+
 const testURL = "https://example.org/x.pdf"
 
 func convertCached(t *testing.T, srv *fakeServer, cs cacheSettings) (*doclingclient.ConvertResponse, bool) {
 	t.Helper()
-	resp, cached, err := runConvertCached(context.Background(), doclingclient.New(srv.URL), testURL, doclingclient.ConvertOptions{}, cs)
+	var warnings bytes.Buffer
+	resp, cached, err := runConvertCached(context.Background(), doclingclient.New(srv.URL), testURL, doclingclient.ConvertOptions{}, cs, &warnings)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if warnings.Len() > 0 {
+		t.Errorf("unexpected cache warnings: %s", warnings.String())
 	}
 	return resp, cached
 }

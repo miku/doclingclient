@@ -228,28 +228,40 @@ to `docli convert` and `docli chunk`. Numeric and boolean defaults marked
 `(auto)` are sent only when you set them explicitly, so docling-serve's own
 defaults stay authoritative on bare invocations.
 
-| Flag                  | Default | Description                                                            |
-|-----------------------|---------|------------------------------------------------------------------------|
-| `--from`              | (auto)  | Input formats, e.g. `pdf,docx`; server autodetects if empty.           |
-| `--ocr`               | `true`  | Enable OCR.                                                            |
-| `--force-ocr`         | `false` | Force OCR over existing text.                                          |
-| `--ocr-lang`          | (auto)  | Comma-separated OCR languages, e.g. `en,de`.                           |
-| `--table-mode`        | (auto)  | `fast` or `accurate`; server default if empty.                         |
-| `--tables`            | (auto)  | Extract table structure. Sent only when explicitly set.                |
-| `--pages`             | (all)   | Page range, e.g. `1-10` or `3`.                                        |
-| `--image-export-mode` | (auto)  | `placeholder`, `embedded`, or `referenced`. Server default if empty.   |
-| `--include-images`    | (auto)  | Include extracted images. Sent only when explicitly set.               |
-| `--images-scale`      | (auto)  | Scale factor for extracted images (server default ~2.0).               |
-| `--abort-on-error`    | `false` | Abort on first error. Sent only when explicitly set.                   |
-| `--document-timeout`  | (none)  | Per-document timeout in seconds.                                       |
-| `--pdf-backend`       | (auto)  | `pypdfium2`, `docling_parse`, `dlparse_v1`, `dlparse_v2`, `dlparse_v4`.|
-| `--pipeline`          | (auto)  | `legacy`, `standard`, `vlm`, or `asr`. Server default if empty.        |
+| Flag                  | Default       | Description                                                             |
+|-----------------------|---------------|-------------------------------------------------------------------------|
+| `--from`              | (auto)        | Input formats, e.g. `pdf,docx`; server autodetects if empty.            |
+| `--ocr`               | (auto)        | Enable OCR. Sent only when explicitly set (server default: on).         |
+| `--force-ocr`         | `false`       | Force OCR over existing text.                                           |
+| `--ocr-lang`          | (auto)        | OCR languages, e.g. `en,de`.                                            |
+| `--table-mode`        | (auto)        | `fast` or `accurate`; server default if empty.                          |
+| `--tables`            | (auto)        | Extract table structure. Sent only when explicitly set.                 |
+| `--pages`             | (all)         | Page range, e.g. `1-10` or `3`.                                         |
+| `--image-export-mode` | `placeholder` | `placeholder`, `embedded`, or `referenced`. See note below.             |
+| `--include-images`    | (auto)        | Include extracted images. Sent only when explicitly set.                |
+| `--images-scale`      | (auto)        | Scale factor for extracted images (server default ~2.0).                |
+| `--abort-on-error`    | `false`       | Abort on first error. Sent only when explicitly set.                    |
+| `--document-timeout`  | (none)        | Per-document timeout in seconds.                                        |
+| `--pdf-backend`       | (auto)        | `pypdfium2`, `docling_parse`, `dlparse_v1`, `dlparse_v2`, `dlparse_v4`. |
+| `--pipeline`          | (auto)        | `legacy`, `standard`, `vlm`, or `asr`. Server default if empty.         |
+
+List flags (`--to`, `--from`, `--ocr-lang`) take comma-separated values, can
+be repeated, or both: `--to md,json --to html` is the same as
+`--to md,json,html`.
+
+`--image-export-mode` is the one flag where docli deliberately overrides the
+server: it sends `placeholder` unless told otherwise, while docling-serve's
+own default is `embedded`. With `placeholder`, markdown and HTML output carry
+an image marker instead of base64-encoded image data, which keeps the output
+small and readable. Pass `--image-export-mode embedded` to get the server's
+behavior. The mode is part of the cache key, so the two settings are cached
+separately.
 
 ### `docli convert` extras
 
 | Flag              | Default | Description                                                                       |
 |-------------------|---------|-----------------------------------------------------------------------------------|
-| `--to`, `-t`      | `md`    | Output formats: `md`, `json`, `html`, `text`, `doctags`.                          |
+| `--to`, `-t`      | `md`    | Output formats: `md`, `json`, `html`, `text`, `doctags`. Duplicates are ignored.  |
 | `--output`, `-o`  | (none)  | Directory to write all requested formats as `<basename>.<ext>`; stdout is silent. |
 | `--status`        | `false` | Emit one status line/object to stderr after the conversion.                       |
 | `--status-format` | `text`  | `text` or `json` (see Caching below).                                             |
@@ -272,9 +284,17 @@ defaults stay authoritative on bare invocations.
 Note: `docli chunk` does not cache results; each invocation re-runs the
 conversion server-side. Only `docli convert` uses the on-disk cache.
 
-Global flags (any subcommand): `--server`/`-s` (env `DOCLING_SERVER`),
-`--api-key`/`-K` (env `DOCLING_API_KEY`), `--tenant`/`-T` (env
-`DOCLING_TENANT_ID`).
+Global flags (any subcommand): `--server`/`-s` (env `DOCLING_SERVER`;
+`http://` is added when the URL has no scheme, so `-s localhost:5001`
+works), `--api-key`/`-K` (env `DOCLING_API_KEY`), `--tenant`/`-T` (env
+`DOCLING_TENANT_ID`), and `--timeout` (env `DOCLING_TIMEOUT`, default `5m`):
+how long a single request to the server may take, e.g. `90s` or `30m`; `0`
+means no limit. Raise it for large documents or busy servers.
+
+Exit status: `0` on success, `1` on any error — invalid flags or arguments,
+an unreachable server, an HTTP error, a timeout, or a conversion the server
+reports as `failure`. A `partial_success` conversion exits `0`; use
+`--status` to see it. Error messages go to stderr, prefixed with `docli:`.
 
 ## Caching
 

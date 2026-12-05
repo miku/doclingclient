@@ -16,9 +16,11 @@ type APIError struct {
 	// Body holds at most the first 64 KiB of the response body.
 	Body string
 	// Method and Path identify the request, e.g. "POST" and
-	// "/v1/convert/source".
+	// "/v1/convert/source"; URL is the full request URL, with any password
+	// redacted.
 	Method string
 	Path   string
+	URL    string
 	// Header is the response header, e.g. for Retry-After or a request ID.
 	Header http.Header
 }
@@ -31,10 +33,19 @@ func (e *APIError) Error() string {
 	if msg == "" {
 		msg = truncate(strings.Join(strings.Fields(e.Body), " "), 512)
 	}
-	if e.Method == "" && e.Path == "" {
+	if e.Method == "" && e.Path == "" && e.URL == "" {
 		return fmt.Sprintf("doclingclient: HTTP %d: %s", e.Status, msg)
 	}
-	return fmt.Sprintf("doclingclient: %s %s: HTTP %d: %s", e.Method, e.Path, e.Status, msg)
+	return fmt.Sprintf("doclingclient: %s %s: HTTP %d: %s", e.Method, requestTarget(e.URL, e.Path), e.Status, msg)
+}
+
+// requestTarget returns the URL for error messages, or the path when the
+// URL is not known.
+func requestTarget(url, path string) string {
+	if url != "" {
+		return url
+	}
+	return path
 }
 
 // Detail returns the message from a FastAPI error body: the "detail" string,
@@ -92,9 +103,11 @@ func IsNotFound(err error) bool {
 // (for example an HTML login page from a proxy), or it is JSON of another
 // shape.
 type UnexpectedResponseError struct {
-	// Method and Path identify the request.
+	// Method and Path identify the request; URL is the full request URL,
+	// with any password redacted.
 	Method string
 	Path   string
+	URL    string
 	// Status is the HTTP status code.
 	Status int
 	// ContentType is the response's Content-Type header.
@@ -109,7 +122,7 @@ type UnexpectedResponseError struct {
 }
 
 func (e *UnexpectedResponseError) Error() string {
-	s := fmt.Sprintf("doclingclient: %s %s: %d %s: %s", e.Method, e.Path, e.Status, http.StatusText(e.Status), e.Reason)
+	s := fmt.Sprintf("doclingclient: %s %s: %d %s: %s", e.Method, requestTarget(e.URL, e.Path), e.Status, http.StatusText(e.Status), e.Reason)
 	if e.Body != "" {
 		s += fmt.Sprintf("; body starts: %q", truncate(e.Body, 200))
 	}

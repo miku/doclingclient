@@ -57,7 +57,7 @@ func TestAPIError_RequestContext(t *testing.T) {
 	if got := apiErr.Header.Get("X-Request-Id"); got != "req-42" {
 		t.Errorf("X-Request-Id = %q", got)
 	}
-	want := "doclingclient: POST /v1/convert/source: HTTP 422: body.options.to_formats.0: Input should be 'md' or 'json'; body.sources: Field required"
+	want := "doclingclient: POST " + srv.URL + "/v1/convert/source: HTTP 422: body.options.to_formats.0: Input should be 'md' or 'json'; body.sources: Field required"
 	if err.Error() != want {
 		t.Errorf("Error() =\n  %s\nwant\n  %s", err, want)
 	}
@@ -71,6 +71,16 @@ func TestAPIError_HTMLBodyOnOneLine(t *testing.T) {
 	}
 	if !strings.Contains(e.Body, "\n") {
 		t.Error("Body should stay raw")
+	}
+}
+
+func TestAPIError_URLPasswordRedacted(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	defer srv.Close()
+	withPassword := strings.Replace(srv.URL, "http://", "http://user:s3cret@", 1)
+	_, err := New(withPassword).Health(context.Background())
+	if err == nil || strings.Contains(err.Error(), "s3cret") || !strings.Contains(err.Error(), "user:xxxxx@") {
+		t.Errorf("Error() = %v, want the password redacted", err)
 	}
 }
 
@@ -112,7 +122,7 @@ func TestUnexpectedResponse_HTMLFromProxy(t *testing.T) {
 	srv, _ := serve(t, "text/html", "<html>login required</html>")
 	_, err := New(srv.URL).ConvertURL(context.Background(), "https://example.org/x.pdf", ConvertOptions{})
 	ue := wantUnexpected(t, err)
-	want := `doclingclient: POST /v1/convert/source: 200 OK: unexpected content type "text/html" (want application/json); body starts: "<html>login required</html>"`
+	want := "doclingclient: POST " + srv.URL + `/v1/convert/source: 200 OK: unexpected content type "text/html" (want application/json); body starts: "<html>login required</html>"`
 	if err.Error() != want {
 		t.Errorf("Error() =\n  %s\nwant\n  %s", err, want)
 	}

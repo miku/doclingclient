@@ -149,6 +149,7 @@ func (c *Client) do(req *http.Request, out any) error {
 			Body:   string(b),
 			Method: req.Method,
 			Path:   req.URL.Path,
+			URL:    req.URL.Redacted(),
 			Header: resp.Header,
 		}
 	}
@@ -162,6 +163,7 @@ func (c *Client) do(req *http.Request, out any) error {
 		return &UnexpectedResponseError{
 			Method:      req.Method,
 			Path:        req.URL.Path,
+			URL:         req.URL.Redacted(),
 			Status:      resp.StatusCode,
 			ContentType: contentType,
 			Body:        cutUTF8(string(body), maxErrorBody),
@@ -175,7 +177,7 @@ func (c *Client) do(req *http.Request, out any) error {
 	}
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return fmt.Errorf("doclingclient: %s %s: reading response: %w", req.Method, req.URL.Path, err)
+		return fmt.Errorf("doclingclient: %s %s: reading response: %w", req.Method, req.URL.Redacted(), err)
 	}
 	if err := json.Unmarshal(body, out); err != nil {
 		reason := "invalid JSON: " + err.Error()

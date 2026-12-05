@@ -4,8 +4,10 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/url"
 	"os"
 	"os/signal"
@@ -27,22 +29,46 @@ var (
 	Buildtime = "unknown"
 )
 
+// defaultTimeout is the per-request timeout when neither --timeout nor
+// DOCLING_TIMEOUT is set; it matches the library's default.
+const defaultTimeout = 5 * time.Minute
+
 // Persistent flags shared by all subcommands.
 type globalOpts struct {
 	server   string
 	apiKey   string
 	tenantID string
+	timeout  time.Duration
 }
 
 func main() {
-	root, _ := newRootCmd()
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer cancel()
+	code := run(ctx, os.Args[1:], os.Stdout, os.Stderr)
+	cancel()
+	os.Exit(code)
+}
 
+// run executes docli with args and returns the exit status: 0 on success,
+// 1 on any error. All output goes to stdout and stderr.
+func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	root, g := newRootCmd()
+	root.SetArgs(args)
+	root.SetOut(stdout)
+	root.SetErr(stderr)
 	if err := root.ExecuteContext(ctx); err != nil {
-		fmt.Fprintf(os.Stderr, "docli: %v\n", err)
-		os.Exit(1)
+		fmt.Fprintf(stderr, "docli: %v\n", err)
+		if isTimeout(err) && ctx.Err() == nil {
+			fmt.Fprintf(stderr, "docli: the request took longer than %s; raise the limit with --timeout or DOCLING_TIMEOUT (0 = no limit)\n", g.timeout)
+		}
+		return 1
 	}
+	return 0
+}
+
+// isTimeout reports whether err is a deadline or network timeout.
+func isTimeout(err error) bool {
+	var ne net.Error
+	return errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &ne) && ne.Timeout())
 }
 
 func newRootCmd() (*cobra.Command, *globalOpts) {
@@ -60,18 +86,58 @@ func newRootCmd() (*cobra.Command, *globalOpts) {
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}
-	root.PersistentFlags().StringVarP(&g.server, "server", "s", envOr("DOCLING_SERVER", doclingclient.DefaultBaseURL), "docling-serve base URL (env DOCLING_SERVER)")
-	root.PersistentFlags().StringVarP(&g.apiKey, "api-key", "K", os.Getenv("DOCLING_API_KEY"), "API key, sent as X-Api-Key (env DOCLING_API_KEY)")
+	root.PersistentFlags().StringVarP(&g.server, "server", "s", envOr("DOCLING_SERVER", doclingclient.DefaultBaseURL), "docling-serve base URL; http:// is added when no scheme is given (env DOCLING_SERVER)")
+	// The key's default stays empty so --help never prints it; the env var
+	// is read in newClient.
+	root.PersistentFlags().StringVarP(&g.apiKey, "api-key", "K", "", "API key, sent as X-Api-Key (env DOCLING_API_KEY)")
 	root.PersistentFlags().StringVarP(&g.tenantID, "tenant", "T", os.Getenv("DOCLING_TENANT_ID"), "tenant ID, sent as X-Tenant-Id (env DOCLING_TENANT_ID)")
+	root.PersistentFlags().DurationVar(&g.timeout, "timeout", defaultTimeout, "per-request timeout, e.g. 90s or 30m; 0 = no limit (env DOCLING_TIMEOUT)")
+
+	root.PersistentPreRunE = func(cmd *cobra.Command, args []string) error {
+		server, err := normalizeServer(g.server)
+		if err != nil {
+			return err
+		}
+		g.server = server
+		if v := os.Getenv("DOCLING_TIMEOUT"); v != "" && !cmd.Flags().Changed("timeout") {
+			d, err := time.ParseDuration(v)
+			if err != nil {
+				return fmt.Errorf("invalid DOCLING_TIMEOUT %q: want a duration like 90s or 30m", v)
+			}
+			g.timeout = d
+		}
+		if g.timeout < 0 {
+			return fmt.Errorf("invalid timeout %s: must not be negative", g.timeout)
+		}
+		return nil
+	}
 
 	root.AddCommand(newConvertCmd(g), newChunkCmd(g), newHealthCmd(g, "health"), newHealthCmd(g, "ready"), newVersionCmd(g))
 	return root, g
 }
 
+// normalizeServer adds http:// to a server given as host[:port] and checks
+// that the result is an http(s) URL with a host.
+func normalizeServer(s string) (string, error) {
+	u := strings.TrimSpace(s)
+	if !strings.Contains(u, "://") {
+		u = "http://" + u
+	}
+	parsed, err := url.Parse(u)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		return "", fmt.Errorf("invalid --server %q: want a URL like http://localhost:5001", s)
+	}
+	return u, nil
+}
+
 func newClient(g *globalOpts) *doclingclient.Client {
-	var opts []doclingclient.Option
-	if g.apiKey != "" {
-		opts = append(opts, doclingclient.WithAPIKey(g.apiKey))
+	opts := []doclingclient.Option{doclingclient.WithTimeout(g.timeout)}
+	apiKey := g.apiKey
+	if apiKey == "" {
+		apiKey = os.Getenv("DOCLING_API_KEY")
+	}
+	if apiKey != "" {
+		opts = append(opts, doclingclient.WithAPIKey(apiKey))
 	}
 	if g.tenantID != "" {
 		opts = append(opts, doclingclient.WithTenantID(g.tenantID))
@@ -110,7 +176,7 @@ cache, and --status-format json for ad-hoc post-processing.`,
 		Args:    cobra.ExactArgs(1),
 		Example: "  docli convert https://arxiv.org/pdf/2206.01062 > paper.md\n  docli convert --to json paper.pdf > paper.json\n  docli convert --to md,json,html --output ./out paper.pdf",
 	}
-	cmd.Flags().StringSliceVarP(&toFormats, "to", "t", []string{"md"}, "output formats: md, json, html, text, doctags")
+	cmd.Flags().StringArrayVarP(&toFormats, "to", "t", []string{"md"}, "output formats, comma-separated or repeated: md, json, html, text, doctags")
 	cmd.Flags().StringVarP(&outputDir, "output", "o", "", "directory to write all requested formats as <basename>.<ext>; stdout stays silent when set")
 	convertFlags := addConvertOptionFlags(cmd)
 	cmd.Flags().BoolVar(&status, "status", false, "print status and processing time to stderr")
@@ -120,12 +186,12 @@ cache, and --status-format json for ad-hoc post-processing.`,
 	cmd.Flags().DurationVar(&cache.maxAge, "max-age", 0, "ignore cached results older than this, e.g. 24h or 720h (0 = no limit)")
 
 	cmd.RunE = func(cmd *cobra.Command, args []string) error {
-		if len(toFormats) == 0 {
-			return fmt.Errorf("--to requires at least one format")
-		}
-		parsedTo, err := parseOutputFormats(toFormats)
+		parsedTo, err := parseOutputFormats(splitList(toFormats))
 		if err != nil {
 			return err
+		}
+		if len(parsedTo) == 0 {
+			return fmt.Errorf("--to requires at least one format")
 		}
 		if err := validateStatusFormat(statusFormat); err != nil {
 			return err
@@ -142,12 +208,12 @@ cache, and --status-format json for ad-hoc post-processing.`,
 		if cache.maxAge < 0 {
 			return fmt.Errorf("invalid --max-age %s: must not be negative", cache.maxAge)
 		}
-		resp, cached, err := runConvertCached(cmd.Context(), client, args[0], opts, cache)
+		resp, cached, err := runConvertCached(cmd.Context(), client, args[0], opts, cache, cmd.ErrOrStderr())
 		if err != nil {
 			return err
 		}
 		if status {
-			if err := writeStatus(os.Stderr, resp, cached, statusFormat); err != nil {
+			if err := writeStatus(cmd.ErrOrStderr(), resp, cached, statusFormat); err != nil {
 				return err
 			}
 		}
@@ -158,7 +224,7 @@ cache, and --status-format json for ad-hoc post-processing.`,
 			return writeOutputs(outputDir, resp.Document, parsedTo)
 		}
 		if len(parsedTo) > 1 {
-			fmt.Fprintf(os.Stderr, "docli: only %q written to stdout (%d formats requested); pass --output <dir> to write all\n", primary, len(parsedTo))
+			fmt.Fprintf(cmd.ErrOrStderr(), "docli: only %q written to stdout (%d formats requested); pass --output <dir> to write all\n", primary, len(parsedTo))
 		}
 		return writeContent(cmd.OutOrStdout(), resp.Document, primary)
 	}
@@ -356,7 +422,7 @@ type cacheSettings struct {
 // On any cache-related error (resolving cache dir, fetching server version,
 // reading or writing the entry) it falls back to a live conversion rather
 // than failing — the cache is an optimisation, not a source of truth.
-func runConvertCached(ctx context.Context, c *doclingclient.Client, input string, opts doclingclient.ConvertOptions, cs cacheSettings) (*doclingclient.ConvertResponse, bool, error) {
+func runConvertCached(ctx context.Context, c *doclingclient.Client, input string, opts doclingclient.ConvertOptions, cs cacheSettings, warn io.Writer) (*doclingclient.ConvertResponse, bool, error) {
 	if cs.off {
 		resp, err := runConvert(ctx, c, input, opts)
 		return resp, false, err
@@ -366,7 +432,7 @@ func runConvertCached(ctx context.Context, c *doclingclient.Client, input string
 	if dir == "" {
 		var err error
 		if dir, err = doclingclient.DefaultCacheDir(); err != nil {
-			fmt.Fprintf(os.Stderr, "docli: cache disabled (no XDG dir): %v\n", err)
+			fmt.Fprintf(warn, "docli: cache disabled (no XDG dir): %v\n", err)
 			resp, err := runConvert(ctx, c, input, opts)
 			return resp, false, err
 		}
@@ -374,18 +440,18 @@ func runConvertCached(ctx context.Context, c *doclingclient.Client, input string
 
 	version, namespace, err := doclingclient.ServerVersion(ctx, c, dir)
 	if err != nil && namespace == "" {
-		fmt.Fprintf(os.Stderr, "docli: cache disabled (no server version): %v\n", err)
+		fmt.Fprintf(warn, "docli: cache disabled (no server version): %v\n", err)
 		resp, err := runConvert(ctx, c, input, opts)
 		return resp, false, err
 	}
 	if err != nil {
 		// The version is known but could not be saved; the cache still works.
-		fmt.Fprintf(os.Stderr, "docli: %v\n", err)
+		fmt.Fprintf(warn, "docli: %v\n", err)
 	}
 
 	fc, err := doclingclient.NewFileCache(dir, namespace)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "docli: cache disabled: %v\n", err)
+		fmt.Fprintf(warn, "docli: cache disabled: %v\n", err)
 		resp, err := runConvert(ctx, c, input, opts)
 		return resp, false, err
 	}
@@ -401,7 +467,7 @@ func runConvertCached(ctx context.Context, c *doclingclient.Client, input string
 	if resp, ok, gerr := fc.Get(key); gerr == nil && ok {
 		return resp, true, nil
 	} else if gerr != nil {
-		fmt.Fprintf(os.Stderr, "docli: cache read failed: %v\n", gerr)
+		fmt.Fprintf(warn, "docli: cache read failed: %v\n", gerr)
 	}
 
 	resp, err := runConvert(ctx, c, input, opts)
@@ -411,7 +477,7 @@ func runConvertCached(ctx context.Context, c *doclingclient.Client, input string
 	switch resp.Status {
 	case doclingclient.StatusSuccess, doclingclient.StatusPartialSuccess:
 		if perr := fc.Put(key, resp); perr != nil {
-			fmt.Fprintf(os.Stderr, "docli: cache write failed: %v\n", perr)
+			fmt.Fprintf(warn, "docli: cache write failed: %v\n", perr)
 		}
 	}
 	return resp, false, nil
@@ -535,6 +601,17 @@ func splitComma(s string) []string {
 	return out
 }
 
+// splitList flattens the values of a repeatable list flag, each of which may
+// itself be comma-separated: ["md,json", "html"] → [md json html]. It is
+// used for every list flag, so they all accept the same syntax.
+func splitList(values []string) []string {
+	var out []string
+	for _, v := range values {
+		out = append(out, splitComma(v)...)
+	}
+	return out
+}
+
 // parsePageRange parses "N" or "N-M" (pages count from 1, both ends
 // included) into [lo, hi].
 func parsePageRange(s string) ([]int, error) {
@@ -563,12 +640,13 @@ var inputFormats = []string{
 	"vtt", "latex",
 }
 
-// parseInputFormats validates every --from value. Empty entries are skipped.
+// parseInputFormats validates every --from value. Empty entries and
+// duplicates are dropped.
 func parseInputFormats(formats []string) ([]string, error) {
 	var out []string
 	for _, s := range formats {
 		s = strings.TrimSpace(s)
-		if s == "" {
+		if s == "" || slices.Contains(out, s) {
 			continue
 		}
 		if !slices.Contains(inputFormats, s) {
@@ -579,15 +657,18 @@ func parseInputFormats(formats []string) ([]string, error) {
 	return out, nil
 }
 
-// parseOutputFormats validates and types every --to value, preserving order.
+// parseOutputFormats validates and types every --to value, preserving order
+// and dropping duplicates, so --to md,md writes md once.
 func parseOutputFormats(formats []string) ([]doclingclient.OutputFormat, error) {
-	out := make([]doclingclient.OutputFormat, len(formats))
-	for i, s := range formats {
+	var out []doclingclient.OutputFormat
+	for _, s := range formats {
 		f, err := doclingclient.ParseOutputFormat(s)
 		if err != nil {
 			return nil, fmt.Errorf("--to: %w", err)
 		}
-		out[i] = f
+		if !slices.Contains(out, f) {
+			out = append(out, f)
+		}
 	}
 	return out, nil
 }
@@ -653,7 +734,7 @@ type convertOptFlags struct {
 	fromFormats     []string
 	ocr             bool
 	forceOCR        bool
-	ocrLang         string
+	ocrLang         []string
 	tableMode       string
 	pages           string
 	imageExportMode string
@@ -672,13 +753,13 @@ type convertOptFlags struct {
 // and numeric flags the user didn't touch.
 func addConvertOptionFlags(cmd *cobra.Command) *convertOptFlags {
 	f := &convertOptFlags{}
-	cmd.Flags().StringSliceVar(&f.fromFormats, "from", nil, "input formats (e.g. pdf,docx); server autodetects if empty")
-	cmd.Flags().BoolVar(&f.ocr, "ocr", true, "enable OCR")
+	cmd.Flags().StringArrayVar(&f.fromFormats, "from", nil, "input formats, comma-separated or repeated, e.g. pdf,docx; server autodetects if empty")
+	cmd.Flags().BoolVar(&f.ocr, "ocr", true, "enable OCR; --ocr=false turns it off")
 	cmd.Flags().BoolVar(&f.forceOCR, "force-ocr", false, "force OCR over existing text")
-	cmd.Flags().StringVar(&f.ocrLang, "ocr-lang", "", "comma-separated OCR languages, e.g. 'en,de'")
+	cmd.Flags().StringArrayVar(&f.ocrLang, "ocr-lang", nil, "OCR languages, comma-separated or repeated, e.g. en,de")
 	cmd.Flags().StringVar(&f.tableMode, "table-mode", "", "table mode: fast or accurate (server default if empty)")
 	cmd.Flags().StringVar(&f.pages, "pages", "", "page range, e.g. '1-10' or '3'")
-	cmd.Flags().StringVar(&f.imageExportMode, "image-export-mode", "placeholder", "image export mode for image-capable outputs: placeholder, embedded, referenced")
+	cmd.Flags().StringVar(&f.imageExportMode, "image-export-mode", "placeholder", "image export mode for image-capable outputs: placeholder, embedded, referenced (the server's own default is embedded)")
 	cmd.Flags().BoolVar(&f.abortOnError, "abort-on-error", false, "abort the conversion on the first error")
 	cmd.Flags().Float64Var(&f.docTimeout, "document-timeout", 0, "per-document timeout in seconds (server default if unset)")
 	cmd.Flags().BoolVar(&f.doTables, "tables", true, "extract table structure")
@@ -692,6 +773,8 @@ func addConvertOptionFlags(cmd *cobra.Command) *convertOptFlags {
 // build constructs a ConvertOptions value from the parsed flags. Numeric/bool
 // flags with non-zero CLI defaults are sent only when the user explicitly set
 // them, so the server's own defaults stay authoritative on bare invocations.
+// The one deliberate exception is --image-export-mode, which always sends
+// placeholder unless told otherwise.
 func (f *convertOptFlags) build(cmd *cobra.Command) (doclingclient.ConvertOptions, error) {
 	imageMode, err := doclingclient.ParseImageExportMode(f.imageExportMode)
 	if err != nil {
@@ -709,22 +792,22 @@ func (f *convertOptFlags) build(cmd *cobra.Command) (doclingclient.ConvertOption
 	if err != nil {
 		return doclingclient.ConvertOptions{}, fmt.Errorf("--pipeline: %w", err)
 	}
-	fromFormats, err := parseInputFormats(f.fromFormats)
+	fromFormats, err := parseInputFormats(splitList(f.fromFormats))
 	if err != nil {
 		return doclingclient.ConvertOptions{}, err
 	}
 
 	opts := doclingclient.ConvertOptions{
 		FromFormats:     fromFormats,
-		DoOCR:           doclingclient.Ptr(f.ocr),
 		ForceOCR:        f.forceOCR,
+		OCRLang:         splitList(f.ocrLang),
 		TableMode:       tableMode,
 		ImageExportMode: imageMode,
 		PDFBackend:      pdfBackend,
 		Pipeline:        pipeline,
 	}
-	if f.ocrLang != "" {
-		opts.OCRLang = splitComma(f.ocrLang)
+	if cmd.Flags().Changed("ocr") {
+		opts.DoOCR = doclingclient.Ptr(f.ocr)
 	}
 	if f.pages != "" {
 		r, err := parsePageRange(f.pages)
