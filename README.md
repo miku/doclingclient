@@ -101,17 +101,26 @@ if err := resp.Err(false); err != nil {
 fmt.Println(resp.Document.MarkdownContent())
 
 // Single-struct request: redirect the result with an explicit delivery
-// target. The server defaults to inbody; use PutTarget / S3Target / ZipTarget
-// on /v1/convert/source. The multipart /v1/convert/file endpoint only
-// supports inbody and zip, expressed as TargetTypeInBody / TargetTypeZip via
-// ProcessFileRequest.TargetType.
+// target. The server defaults to inbody. With PutTarget or S3Target the
+// server delivers the result itself and resp.Summary carries the document
+// counts instead of resp.Document; resp.Err reports failed documents.
+// ZipTarget (and TargetTypeZip for ProcessFile) is not supported yet and is
+// rejected before the request is sent.
 resp, err = c.ProcessURL(ctx, doclingclient.ProcessURLRequest{
     Sources: []doclingclient.Source{
         doclingclient.NewHTTPSource("https://arxiv.org/pdf/2206.01062"),
     },
     Target: doclingclient.PutTarget{URL: "https://sink.example/result"},
 })
+if err == nil && resp.Err(false) == nil {
+    fmt.Println(resp.Summary.NumSucceeded, "documents delivered")
+}
 ```
+
+Errors: a non-2xx response is an `*APIError` (`Detail()` returns the server's
+message, e.g. the list of invalid fields for a 422; see also `AsAPIError` and
+`IsNotFound`). A 2xx response that is not the expected result, such as an
+HTML login page from a proxy, is an `*UnexpectedResponseError`.
 
 The library covers `/v1/convert/source` (URL or base64 in-body), `/v1/convert/file`
 (streamed multipart upload), and the `/health`, `/ready`, `/version` routes.

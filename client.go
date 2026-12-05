@@ -9,12 +9,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"mime"
 	"mime/multipart"
 	"net/http"
 	"path/filepath"
 	"strings"
 	"time"
-	"unicode/utf8"
 )
 
 // maxErrorBody caps how much of a non-2xx response body is read into an
@@ -100,29 +100,6 @@ func New(baseURL string, opts ...Option) *Client {
 	return c
 }
 
-// APIError is returned for non-2xx responses from the docling-serve API.
-// Body holds at most the first 64 KiB of the response body.
-type APIError struct {
-	Status int
-	Body   string
-}
-
-func (e *APIError) Error() string {
-	return fmt.Sprintf("doclingclient: HTTP %d: %s", e.Status, truncate(e.Body, 512))
-}
-
-// truncate shortens s to at most n bytes plus an ellipsis, cutting on a rune
-// boundary so the result stays valid UTF-8.
-func truncate(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-	for n > 0 && !utf8.RuneStart(s[n]) {
-		n--
-	}
-	return s[:n] + "..."
-}
-
 // newRequest builds an http.Request relative to BaseURL and applies common
 // headers. body may be nil.
 func (c *Client) newRequest(ctx context.Context, method, path string, body io.Reader) (*http.Request, error) {
@@ -143,9 +120,18 @@ func (c *Client) newRequest(ctx context.Context, method, path string, body io.Re
 	return req, nil
 }
 
-// doJSON sends req and decodes a JSON response into out. If out is nil the
-// body is discarded. Non-2xx responses are returned as *APIError.
-func (c *Client) doJSON(req *http.Request, out any) error {
+// responseChecker is implemented by result types that can tell when a 2xx
+// JSON body decoded without error but is not the result they describe.
+type responseChecker interface {
+	// checkResponse returns why body is not the expected result, or "".
+	checkResponse(body []byte) string
+}
+
+// do sends req and decodes a JSON response into out. If out is nil the body
+// is discarded. Non-2xx responses are returned as *APIError. A 2xx response
+// that cannot be read into out (a zip archive, a non-JSON body, JSON of the
+// wrong shape) is returned as *UnexpectedResponseError.
+func (c *Client) do(req *http.Request, out any) error {
 	hc := c.HTTPClient
 	if hc == nil {
 		hc = http.DefaultClient
@@ -158,13 +144,56 @@ func (c *Client) doJSON(req *http.Request, out any) error {
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody))
-		return &APIError{Status: resp.StatusCode, Body: string(b)}
+		return &APIError{
+			Status: resp.StatusCode,
+			Body:   string(b),
+			Method: req.Method,
+			Path:   req.URL.Path,
+			Header: resp.Header,
+		}
 	}
 	if out == nil {
 		_, _ = io.Copy(io.Discard, resp.Body)
 		return nil
 	}
-	return json.NewDecoder(resp.Body).Decode(out)
+
+	contentType := resp.Header.Get("Content-Type")
+	unexpected := func(reason string, body []byte, err error) error {
+		return &UnexpectedResponseError{
+			Method:      req.Method,
+			Path:        req.URL.Path,
+			Status:      resp.StatusCode,
+			ContentType: contentType,
+			Body:        cutUTF8(string(body), maxErrorBody),
+			Reason:      reason,
+			Err:         err,
+		}
+	}
+	mediaType, _, _ := mime.ParseMediaType(contentType)
+	if mediaType == "application/zip" {
+		return unexpected("got a zip archive, which this method cannot decode", nil, nil)
+	}
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return fmt.Errorf("doclingclient: %s %s: reading response: %w", req.Method, req.URL.Path, err)
+	}
+	if err := json.Unmarshal(body, out); err != nil {
+		reason := "invalid JSON: " + err.Error()
+		if mediaType != "" && !isJSONMediaType(mediaType) {
+			reason = fmt.Sprintf("unexpected content type %q (want application/json)", contentType)
+		}
+		return unexpected(reason, body, err)
+	}
+	if rc, ok := out.(responseChecker); ok {
+		if reason := rc.checkResponse(body); reason != "" {
+			return unexpected(reason, body, nil)
+		}
+	}
+	return nil
+}
+
+func isJSONMediaType(mt string) bool {
+	return mt == "application/json" || strings.HasSuffix(mt, "+json")
 }
 
 // postJSON marshals v as JSON and POSTs it to path.
@@ -178,7 +207,7 @@ func (c *Client) postJSON(ctx context.Context, path string, v, out any) error {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	return c.doJSON(req, out)
+	return c.do(req, out)
 }
 
 // postMultipart POSTs a multipart/form-data body to path and decodes the
@@ -209,7 +238,7 @@ func (c *Client) postMultipart(ctx context.Context, path string, write func(*mul
 		_ = pw.CloseWithError(err)
 	}()
 
-	return c.doJSON(req, out)
+	return c.do(req, out)
 }
 
 // writeFiles adds one "files" part per file.

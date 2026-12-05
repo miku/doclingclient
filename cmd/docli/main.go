@@ -9,7 +9,10 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"path"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -422,69 +425,74 @@ func formatExtension(f doclingclient.OutputFormat) string {
 }
 
 // writeOutputs writes one file per requested format into dir, named after the
-// server-reported source filename (extension stripped). Errors out before
-// writing anything if any format's content is empty.
+// server-reported source filename (extension stripped). Nothing is written
+// unless every requested format has content.
 func writeOutputs(dir string, doc doclingclient.Document, formats []doclingclient.OutputFormat) error {
-	base := strings.TrimSuffix(doc.Filename, filepath.Ext(doc.Filename))
-	if base == "" {
-		base = "output"
+	base := outputBase(doc.Filename)
+	paths := make([]string, len(formats))
+	contents := make([][]byte, len(formats))
+	for i, f := range formats {
+		paths[i] = filepath.Join(dir, base+formatExtension(f))
+		content, err := formatContent(doc, f)
+		if err != nil {
+			return fmt.Errorf("%w for %s; no files written", err, paths[i])
+		}
+		contents[i] = content
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	for _, f := range formats {
-		var content []byte
-		switch f {
-		case doclingclient.FormatJSON:
-			content = doc.JSONContent()
-		case doclingclient.FormatMD:
-			content = []byte(doc.MarkdownContent())
-		case doclingclient.FormatHTML:
-			content = []byte(doc.HTMLContent())
-		case doclingclient.FormatText:
-			content = []byte(doc.TextContent())
-		case doclingclient.FormatDoctags:
-			content = []byte(doc.DoctagsContent())
-		default:
-			return fmt.Errorf("unknown output format: %s", f)
-		}
-		if len(content) == 0 {
-			return fmt.Errorf("server returned no %s content", f)
-		}
-		path := filepath.Join(dir, base+formatExtension(f))
-		if err := os.WriteFile(path, content, 0o644); err != nil {
+	for i, path := range paths {
+		if err := os.WriteFile(path, contents[i], 0o644); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
+// outputBase derives the output file stem from the server-reported filename.
+// The name comes from the server, so only its last path element is used; a
+// name that is not a plain file name falls back to "output".
+func outputBase(filename string) string {
+	name := path.Base(strings.ReplaceAll(filename, `\`, "/"))
+	name = strings.TrimSuffix(name, path.Ext(name))
+	switch name {
+	case "", ".", "..", "/":
+		return "output"
+	}
+	return name
+}
+
+// formatContent returns doc's content in format f. It fails if the format is
+// unknown or the server returned no content for it.
+func formatContent(doc doclingclient.Document, f doclingclient.OutputFormat) ([]byte, error) {
+	var content []byte
+	switch f {
+	case doclingclient.FormatJSON:
+		content = doc.JSONContent()
+	case doclingclient.FormatMD:
+		content = []byte(doc.MarkdownContent())
+	case doclingclient.FormatHTML:
+		content = []byte(doc.HTMLContent())
+	case doclingclient.FormatText:
+		content = []byte(doc.TextContent())
+	case doclingclient.FormatDoctags:
+		content = []byte(doc.DoctagsContent())
+	default:
+		return nil, fmt.Errorf("unknown output format: %s", f)
+	}
+	if len(content) == 0 {
+		return nil, fmt.Errorf("server returned no %s content", f)
+	}
+	return content, nil
+}
+
 func writeContent(w io.Writer, doc doclingclient.Document, format doclingclient.OutputFormat) error {
-	if format == doclingclient.FormatJSON {
-		jc := doc.JSONContent()
-		if len(jc) == 0 {
-			return fmt.Errorf("server returned no %s content", format)
-		}
-		_, err := w.Write(jc)
+	content, err := formatContent(doc, format)
+	if err != nil {
 		return err
 	}
-	var content string
-	switch format {
-	case doclingclient.FormatMD:
-		content = doc.MarkdownContent()
-	case doclingclient.FormatHTML:
-		content = doc.HTMLContent()
-	case doclingclient.FormatText:
-		content = doc.TextContent()
-	case doclingclient.FormatDoctags:
-		content = doc.DoctagsContent()
-	default:
-		return fmt.Errorf("unknown output format: %s", format)
-	}
-	if content == "" {
-		return fmt.Errorf("server returned no %s content", format)
-	}
-	_, err := io.WriteString(w, content)
+	_, err = w.Write(content)
 	return err
 }
 
@@ -505,19 +513,48 @@ func splitComma(s string) []string {
 	return out
 }
 
+// parsePageRange parses "N" or "N-M" (pages count from 1, both ends
+// included) into [lo, hi].
 func parsePageRange(s string) ([]int, error) {
-	if strings.Contains(s, "-") {
-		var lo, hi int
-		if _, err := fmt.Sscanf(s, "%d-%d", &lo, &hi); err != nil {
-			return nil, fmt.Errorf("invalid page range %q: %w", s, err)
+	loStr, hiStr, isRange := strings.Cut(s, "-")
+	if !isRange {
+		hiStr = loStr
+	}
+	lo, loErr := strconv.Atoi(strings.TrimSpace(loStr))
+	hi, hiErr := strconv.Atoi(strings.TrimSpace(hiStr))
+	switch {
+	case loErr != nil || hiErr != nil:
+		return nil, fmt.Errorf("invalid --pages %q: want N or N-M, e.g. 3 or 1-10", s)
+	case lo < 1:
+		return nil, fmt.Errorf("invalid --pages %q: the first page is 1", s)
+	case hi < lo:
+		return nil, fmt.Errorf("invalid --pages %q: the range ends before it starts", s)
+	}
+	return []int{lo, hi}, nil
+}
+
+// inputFormats lists the from_formats values docling-serve accepts (the
+// InputFormat enum in openapi.json).
+var inputFormats = []string{
+	"docx", "pptx", "html", "image", "pdf", "asciidoc", "md", "csv", "xlsx",
+	"xml_uspto", "xml_jats", "xml_xbrl", "mets_gbs", "json_docling", "audio",
+	"vtt", "latex",
+}
+
+// parseInputFormats validates every --from value. Empty entries are skipped.
+func parseInputFormats(formats []string) ([]string, error) {
+	var out []string
+	for _, s := range formats {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
 		}
-		return []int{lo, hi}, nil
+		if !slices.Contains(inputFormats, s) {
+			return nil, fmt.Errorf("--from: invalid input format %q (want one of: %s)", s, strings.Join(inputFormats, ", "))
+		}
+		out = append(out, s)
 	}
-	var p int
-	if _, err := fmt.Sscanf(s, "%d", &p); err != nil {
-		return nil, fmt.Errorf("invalid page %q: %w", s, err)
-	}
-	return []int{p, p}, nil
+	return out, nil
 }
 
 // parseOutputFormats validates and types every --to value, preserving order.
@@ -650,9 +687,13 @@ func (f *convertOptFlags) build(cmd *cobra.Command) (doclingclient.ConvertOption
 	if err != nil {
 		return doclingclient.ConvertOptions{}, fmt.Errorf("--pipeline: %w", err)
 	}
+	fromFormats, err := parseInputFormats(f.fromFormats)
+	if err != nil {
+		return doclingclient.ConvertOptions{}, err
+	}
 
 	opts := doclingclient.ConvertOptions{
-		FromFormats:     f.fromFormats,
+		FromFormats:     fromFormats,
 		DoOCR:           doclingclient.Ptr(f.ocr),
 		ForceOCR:        f.forceOCR,
 		TableMode:       tableMode,

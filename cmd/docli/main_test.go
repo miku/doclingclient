@@ -93,8 +93,19 @@ func TestParsePageRange(t *testing.T) {
 	}{
 		{"3", []int{3, 3}, false},
 		{"1-10", []int{1, 10}, false},
+		{" 2 - 4 ", []int{2, 4}, false},
+		{"5-5", []int{5, 5}, false},
 		{"abc", nil, true},
 		{"-", nil, true},
+		{"1-10abc", nil, true},
+		{"3abc", nil, true},
+		{"5-1", nil, true},
+		{"0", nil, true},
+		{"0-3", nil, true},
+		{"-5", nil, true},
+		{"1-", nil, true},
+		{"1-2-3", nil, true},
+		{"", nil, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.in, func(t *testing.T) {
@@ -276,6 +287,86 @@ func TestWriteOutputs_EmptyContent(t *testing.T) {
 	doc := doclingclient.Document{Filename: "x.pdf"}
 	if err := writeOutputs(dir, doc, []doclingclient.OutputFormat{doclingclient.FormatMD}); err == nil {
 		t.Error("expected error for empty content")
+	}
+}
+
+func TestWriteOutputs_NothingWrittenWhenAFormatIsMissing(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "out")
+	doc := doclingclient.Document{
+		Filename: "paper.pdf",
+		Contents: []doclingclient.Content{doclingclient.MarkdownContent("# hi")},
+	}
+	err := writeOutputs(dir, doc, []doclingclient.OutputFormat{doclingclient.FormatMD, doclingclient.FormatHTML})
+	if err == nil {
+		t.Fatal("expected error for missing html")
+	}
+	want := "server returned no html content for " + filepath.Join(dir, "paper.html") + "; no files written"
+	if err.Error() != want {
+		t.Errorf("err = %q, want %q", err, want)
+	}
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Errorf("output dir should not exist: %v", err)
+	}
+}
+
+func TestWriteOutputs_ServerFilenameCannotEscapeDir(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "a", "out")
+	doc := doclingclient.Document{
+		Filename: "../../escaped.pdf",
+		Contents: []doclingclient.Content{doclingclient.MarkdownContent("# hi")},
+	}
+	if err := writeOutputs(dir, doc, []doclingclient.OutputFormat{doclingclient.FormatMD}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "escaped.md")); err != nil {
+		t.Errorf("expected escaped.md inside dir: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "escaped.md")); !os.IsNotExist(err) {
+		t.Errorf("file written outside dir: %v", err)
+	}
+}
+
+func TestOutputBase(t *testing.T) {
+	cases := map[string]string{
+		"paper.pdf":          "paper",
+		"paper.tar.gz":       "paper.tar",
+		"noext":              "noext",
+		"../../etc/x.pdf":    "x",
+		"/abs/path/y.docx":   "y",
+		`..\..\win\z.pdf`:    "z",
+		"dir/":               "dir",
+		"":                   "output",
+		".":                  "output",
+		"..":                 "output",
+		"/":                  "output",
+		".pdf":               "output",
+		"../..":              "output",
+		"a/b/../../..":       "output",
+		"ünïcødé name.pdf":   "ünïcødé name",
+		"report.v2.final.md": "report.v2.final",
+	}
+	for in, want := range cases {
+		if got := outputBase(in); got != want {
+			t.Errorf("outputBase(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestParseInputFormats(t *testing.T) {
+	got, err := parseInputFormats([]string{"pdf", " docx ", ""})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0] != "pdf" || got[1] != "docx" {
+		t.Errorf("got %v", got)
+	}
+	if got, err := parseInputFormats(nil); err != nil || got != nil {
+		t.Errorf("nil input: got %v, %v", got, err)
+	}
+	_, err = parseInputFormats([]string{"pdf", "docxx"})
+	if err == nil || !strings.Contains(err.Error(), `"docxx"`) || !strings.Contains(err.Error(), "xml_jats") {
+		t.Errorf("err = %v, want invalid format with list of valid ones", err)
 	}
 }
 

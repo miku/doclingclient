@@ -68,6 +68,14 @@ type ChunkResponse struct {
 	ProcessingTime float64           `json:"processing_time"`
 }
 
+// checkResponse rejects JSON without the required "chunks" field.
+func (r *ChunkResponse) checkResponse([]byte) string {
+	if r.Chunks == nil {
+		return `JSON has no "chunks" field, so it is not a chunking result`
+	}
+	return ""
+}
+
 // ChunkHybridURLRequest is the body of POST /v1/chunk/hybrid/source.
 type ChunkHybridURLRequest struct {
 	Sources             []Source             `json:"sources"`

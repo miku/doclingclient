@@ -266,7 +266,7 @@ func TestProcessURL_PutTargetSerialized(t *testing.T) {
 	}
 }
 
-func TestProcessFile_ZipTargetFormField(t *testing.T) {
+func TestProcessFile_TargetTypeFormField(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mr, err := r.MultipartReader()
 		if err != nil {
@@ -286,8 +286,8 @@ func TestProcessFile_ZipTargetFormField(t *testing.T) {
 				targetType = string(b)
 			}
 		}
-		if targetType != "zip" {
-			t.Errorf("target_type = %q, want zip", targetType)
+		if targetType != "inbody" {
+			t.Errorf("target_type = %q, want inbody", targetType)
 		}
 		_, _ = w.Write([]byte(`{"status":"success","processing_time":0,"document":{"filename":"x.pdf"}}`))
 	}))
@@ -297,7 +297,7 @@ func TestProcessFile_ZipTargetFormField(t *testing.T) {
 		context.Background(),
 		ProcessFileRequest{
 			Files:      []File{FileReader{Filename: "x.pdf", Reader: bytes.NewReader([]byte("pdf"))}},
-			TargetType: TargetTypeZip,
+			TargetType: TargetTypeInBody,
 		},
 	)
 	if err != nil {

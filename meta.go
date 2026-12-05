@@ -26,7 +26,7 @@ func (c *Client) getHealth(ctx context.Context, path string) (*HealthResponse, e
 		return nil, err
 	}
 	var out HealthResponse
-	if err := c.doJSON(req, &out); err != nil {
+	if err := c.do(req, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -40,7 +40,7 @@ func (c *Client) Version(ctx context.Context) (map[string]any, error) {
 		return nil, err
 	}
 	out := map[string]any{}
-	if err := c.doJSON(req, &out); err != nil {
+	if err := c.do(req, &out); err != nil {
 		return nil, err
 	}
 	return out, nil

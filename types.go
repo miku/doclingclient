@@ -303,6 +303,8 @@ func (t InBodyTarget) MarshalJSON() ([]byte, error) {
 }
 
 // ZipTarget asks the server to return the converted document as a zip blob.
+// ProcessURL cannot return a zip archive and rejects this target before
+// sending the request.
 type ZipTarget struct{}
 
 // Kind reports the target variant.
@@ -314,6 +316,8 @@ func (t ZipTarget) MarshalJSON() ([]byte, error) {
 }
 
 // PutTarget asks the server to HTTP PUT the converted result to URL.
+// ProcessURL then returns a ConvertResponse with Summary set instead of
+// Document.
 type PutTarget struct {
 	URL string `json:"url"`
 }
@@ -331,6 +335,8 @@ func (t PutTarget) MarshalJSON() ([]byte, error) {
 }
 
 // S3Target asks the server to upload the converted result to S3.
+// ProcessURL then returns a ConvertResponse with Summary set instead of
+// Document.
 type S3Target struct {
 	Endpoint  string `json:"endpoint"`
 	AccessKey string `json:"access_key"`
@@ -354,7 +360,8 @@ func (t S3Target) MarshalJSON() ([]byte, error) {
 
 // TargetType is the value the multipart /v1/convert/file endpoint accepts in
 // its "target_type" form field. The file endpoint does not support PutTarget
-// or S3Target — only inbody or zip.
+// or S3Target — only inbody or zip. ProcessFile cannot return a zip archive
+// and rejects TargetTypeZip before sending the request.
 type TargetType string
 
 const (
@@ -369,6 +376,49 @@ type ConvertResponse struct {
 	Status         ConversionStatus `json:"status"`
 	Errors         []ErrorItem      `json:"errors,omitempty"`
 	ProcessingTime float64          `json:"processing_time"`
+
+	// Summary is set instead of Document and Status when the result was
+	// delivered to a PutTarget or S3Target: the server then returns only
+	// document counts. Err reports failed documents.
+	Summary *TargetSummary `json:"-"`
+}
+
+// TargetSummary is what docling-serve returns in place of a document when
+// the result goes to a PutTarget or S3Target.
+type TargetSummary struct {
+	NumConverted int `json:"num_converted"`
+	NumSucceeded int `json:"num_succeeded"`
+	NumFailed    int `json:"num_failed"`
+}
+
+// status maps the counts onto a ConversionStatus.
+func (s TargetSummary) status() ConversionStatus {
+	switch {
+	case s.NumFailed == 0:
+		return StatusSuccess
+	case s.NumSucceeded == 0:
+		return StatusFailure
+	}
+	return StatusPartialSuccess
+}
+
+// checkResponse rejects JSON that is neither a conversion result nor a
+// target summary, and fills in Summary for the latter.
+func (r *ConvertResponse) checkResponse(body []byte) string {
+	if r.Status != "" {
+		return ""
+	}
+	var probe struct {
+		NumConverted *int `json:"num_converted"`
+	}
+	if json.Unmarshal(body, &probe) == nil && probe.NumConverted != nil {
+		var s TargetSummary
+		if json.Unmarshal(body, &s) == nil {
+			r.Summary = &s
+			return ""
+		}
+	}
+	return `JSON has no "status" field, so it is not a conversion result`
 }
 
 // Document holds the converted representations the server produced. Contents
@@ -558,9 +608,15 @@ type ErrorItem struct {
 type ConvertError struct {
 	Status ConversionStatus
 	Errors []ErrorItem
+	// Summary is set when the result went to a PutTarget or S3Target.
+	Summary *TargetSummary
 }
 
 func (e *ConvertError) Error() string {
+	if len(e.Errors) == 0 && e.Summary != nil {
+		return fmt.Sprintf("doclingclient: conversion %s: %d of %d documents failed",
+			e.Status, e.Summary.NumFailed, e.Summary.NumConverted)
+	}
 	if len(e.Errors) == 0 {
 		return fmt.Sprintf("doclingclient: conversion %s with no error details", e.Status)
 	}
@@ -575,13 +631,20 @@ func (e *ConvertError) Error() string {
 // when partialIsError is true and the status is partial_success. The HTTP
 // call itself can succeed while the conversion fails — callers that don't
 // check Status by hand should call this.
+//
+// For a PutTarget or S3Target result (Summary set), all documents failing
+// counts as failure and some failing as partial_success.
 func (r *ConvertResponse) Err(partialIsError bool) error {
-	switch r.Status {
+	status := r.Status
+	if status == "" && r.Summary != nil {
+		status = r.Summary.status()
+	}
+	switch status {
 	case StatusFailure:
-		return &ConvertError{Status: r.Status, Errors: r.Errors}
+		return &ConvertError{Status: status, Errors: r.Errors, Summary: r.Summary}
 	case StatusPartialSuccess:
 		if partialIsError {
-			return &ConvertError{Status: r.Status, Errors: r.Errors}
+			return &ConvertError{Status: status, Errors: r.Errors, Summary: r.Summary}
 		}
 	}
 	return nil

@@ -31,9 +31,18 @@ type ProcessFileRequest struct {
 
 // ProcessURL sends a JSON request to /v1/convert/source. Use this when your
 // inputs are URLs or already base64-encoded files.
+//
+// With a PutTarget or S3Target the server delivers the result elsewhere and
+// the returned ConvertResponse carries a Summary instead of a Document.
+// ZipTarget is rejected, since this method cannot return a zip archive.
 func (c *Client) ProcessURL(ctx context.Context, req ProcessURLRequest) (*ConvertResponse, error) {
 	if len(req.Sources) == 0 {
 		return nil, fmt.Errorf("doclingclient: no sources provided")
+	}
+	if req.Target != nil {
+		if err := checkDecodableTarget("ProcessURL", req.Target.Kind()); err != nil {
+			return nil, err
+		}
 	}
 	var out ConvertResponse
 	if err := c.postJSON(ctx, "/v1/convert/source", req, &out); err != nil {
@@ -44,9 +53,13 @@ func (c *Client) ProcessURL(ctx context.Context, req ProcessURLRequest) (*Conver
 
 // ProcessFile uploads files via multipart/form-data to /v1/convert/file.
 // Prefer this over ProcessURL for large local files to avoid base64 overhead.
+// TargetTypeZip is rejected, since this method cannot return a zip archive.
 func (c *Client) ProcessFile(ctx context.Context, req ProcessFileRequest) (*ConvertResponse, error) {
 	if len(req.Files) == 0 {
 		return nil, fmt.Errorf("doclingclient: no files provided")
+	}
+	if err := checkDecodableTarget("ProcessFile", TargetKind(req.TargetType)); err != nil {
+		return nil, err
 	}
 
 	write := func(mw *multipart.Writer) error {
@@ -65,6 +78,16 @@ func (c *Client) ProcessFile(ctx context.Context, req ProcessFileRequest) (*Conv
 		return nil, err
 	}
 	return &out, nil
+}
+
+// checkDecodableTarget fails for targets whose result is a zip archive
+// rather than JSON. Rejecting them before sending spares the server a
+// conversion whose result could not be returned.
+func checkDecodableTarget(method string, kind TargetKind) error {
+	if kind == TargetKindZip {
+		return fmt.Errorf("doclingclient: %s: a zip target returns a zip archive, which %s cannot return", method, method)
+	}
+	return nil
 }
 
 // ConvertURL is a convenience wrapper around ProcessURL for a single HTTP
