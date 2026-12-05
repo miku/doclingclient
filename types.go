@@ -562,13 +562,13 @@ type ConvertError struct {
 
 func (e *ConvertError) Error() string {
 	if len(e.Errors) == 0 {
-		return fmt.Sprintf("docling: conversion %s with no error details", e.Status)
+		return fmt.Sprintf("doclingclient: conversion %s with no error details", e.Status)
 	}
 	parts := make([]string, 0, len(e.Errors))
 	for _, ei := range e.Errors {
 		parts = append(parts, fmt.Sprintf("[%s/%s] %s", ei.ComponentType, ei.ModuleName, ei.ErrorMessage))
 	}
-	return fmt.Sprintf("docling: conversion %s: %s", e.Status, strings.Join(parts, "; "))
+	return fmt.Sprintf("doclingclient: conversion %s: %s", e.Status, strings.Join(parts, "; "))
 }
 
 // Err returns a non-nil error when the server reports a failure status or
@@ -589,14 +589,3 @@ func (r *ConvertResponse) Err(partialIsError bool) error {
 
 // Ptr returns a pointer to v. Handy for ConvertOptions fields like DoOCR.
 func Ptr[T any](v T) *T { return &v }
-
-// castStrings widens a slice of any underlying-string type to []string. Used
-// internally to feed typed enum slices (e.g. []OutputFormat) into helpers
-// that accept []string.
-func castStrings[T ~string](vs []T) []string {
-	out := make([]string, len(vs))
-	for i, v := range vs {
-		out[i] = string(v)
-	}
-	return out
-}

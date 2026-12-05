@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"mime/multipart"
-	"net/http"
 	"os"
 	"path/filepath"
 )
@@ -50,49 +49,19 @@ func (c *Client) ProcessFile(ctx context.Context, req ProcessFileRequest) (*Conv
 		return nil, fmt.Errorf("doclingclient: no files provided")
 	}
 
-	pr, pw := io.Pipe()
-	mw := multipart.NewWriter(pw)
-
-	go func() {
-		// Errors from the goroutine are surfaced via CloseWithError on the
-		// pipe; the http transport will then see them as a read error.
-		var err error
-		defer func() {
-			cerr := mw.Close()
-			if err == nil {
-				err = cerr
-			}
-			_ = pw.CloseWithError(err)
-		}()
-
-		if err = encodeFormFields(mw, req.ConvertOptions, ""); err != nil {
-			return
+	write := func(mw *multipart.Writer) error {
+		if err := encodeFormFields(mw, req.ConvertOptions, ""); err != nil {
+			return err
 		}
 		if req.TargetType != "" {
-			if err = mw.WriteField("target_type", string(req.TargetType)); err != nil {
-				return
+			if err := mw.WriteField("target_type", string(req.TargetType)); err != nil {
+				return err
 			}
 		}
-		for _, f := range req.Files {
-			var part io.Writer
-			part, err = mw.CreateFormFile("files", filepath.Base(f.Name()))
-			if err != nil {
-				return
-			}
-			if _, err = io.Copy(part, f); err != nil {
-				return
-			}
-		}
-	}()
-
-	r, err := c.newRequest(ctx, http.MethodPost, "/v1/convert/file", pr)
-	if err != nil {
-		return nil, err
+		return writeFiles(mw, req.Files)
 	}
-	r.Header.Set("Content-Type", mw.FormDataContentType())
-
 	var out ConvertResponse
-	if err := c.doJSON(r, &out); err != nil {
+	if err := c.postMultipart(ctx, "/v1/convert/file", write, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil

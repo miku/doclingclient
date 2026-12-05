@@ -4,9 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"mime/multipart"
-	"net/http"
 	"os"
 	"path/filepath"
 )
@@ -145,50 +143,22 @@ func chunkFile(ctx context.Context, c *Client, path string, files []File, conver
 		return nil, fmt.Errorf("doclingclient: no files provided")
 	}
 
-	pr, pw := io.Pipe()
-	mw := multipart.NewWriter(pw)
-
-	go func() {
-		var err error
-		defer func() {
-			cerr := mw.Close()
-			if err == nil {
-				err = cerr
-			}
-			_ = pw.CloseWithError(err)
-		}()
-
-		if err = encodeFormFields(mw, convertOpts, "convert_"); err != nil {
-			return
+	write := func(mw *multipart.Writer) error {
+		if err := encodeFormFields(mw, convertOpts, "convert_"); err != nil {
+			return err
 		}
-		if err = encodeFormFields(mw, chunkOpts, "chunking_"); err != nil {
-			return
+		if err := encodeFormFields(mw, chunkOpts, "chunking_"); err != nil {
+			return err
 		}
 		if includeConvertedDoc {
-			if err = mw.WriteField("include_converted_doc", "true"); err != nil {
-				return
+			if err := mw.WriteField("include_converted_doc", "true"); err != nil {
+				return err
 			}
 		}
-		for _, f := range files {
-			var part io.Writer
-			part, err = mw.CreateFormFile("files", filepath.Base(f.Name()))
-			if err != nil {
-				return
-			}
-			if _, err = io.Copy(part, f); err != nil {
-				return
-			}
-		}
-	}()
-
-	req, err := c.newRequest(ctx, http.MethodPost, path, pr)
-	if err != nil {
-		return nil, err
+		return writeFiles(mw, files)
 	}
-	req.Header.Set("Content-Type", mw.FormDataContentType())
-
 	var out ChunkResponse
-	if err := c.doJSON(req, &out); err != nil {
+	if err := c.postMultipart(ctx, path, write, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil

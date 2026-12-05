@@ -228,17 +228,3 @@ func TestTargetMarshalJSON(t *testing.T) {
 		})
 	}
 }
-
-func TestCastStrings(t *testing.T) {
-	in := []OutputFormat{FormatMD, FormatJSON, FormatHTML}
-	got := castStrings(in)
-	want := []string{"md", "json", "html"}
-	if len(got) != len(want) {
-		t.Fatalf("got %v, want %v", got, want)
-	}
-	for i := range got {
-		if got[i] != want[i] {
-			t.Errorf("got %v, want %v", got, want)
-		}
-	}
-}

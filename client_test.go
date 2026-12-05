@@ -8,9 +8,11 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func TestClient_New_TrimsTrailingSlash(t *testing.T) {
@@ -51,13 +53,51 @@ func TestClient_WithTimeout(t *testing.T) {
 	if c.HTTPClient.Timeout != 7*time.Second {
 		t.Errorf("Timeout = %v", c.HTTPClient.Timeout)
 	}
-	// WithTimeout after WithHTTPClient mutates the supplied client.
-	custom := &http.Client{}
-	c2 := New("", WithHTTPClient(custom), WithTimeout(3*time.Second))
-	if custom.Timeout != 3*time.Second {
-		t.Errorf("custom.Timeout = %v", custom.Timeout)
+	// With a custom client, the timeout applies in either option order and
+	// the caller's client is copied, not modified.
+	orders := map[string]func(*http.Client, time.Duration) []Option{
+		"client first": func(h *http.Client, d time.Duration) []Option {
+			return []Option{WithHTTPClient(h), WithTimeout(d)}
+		},
+		"timeout first": func(h *http.Client, d time.Duration) []Option {
+			return []Option{WithTimeout(d), WithHTTPClient(h)}
+		},
 	}
-	_ = c2
+	for name, opts := range orders {
+		t.Run(name, func(t *testing.T) {
+			custom := &http.Client{Transport: http.DefaultTransport}
+			c := New("", opts(custom, 3*time.Second)...)
+			if c.HTTPClient.Timeout != 3*time.Second {
+				t.Errorf("Timeout = %v, want 3s", c.HTTPClient.Timeout)
+			}
+			if c.HTTPClient.Transport != http.DefaultTransport {
+				t.Error("custom client's transport not kept")
+			}
+			if custom.Timeout != 0 {
+				t.Errorf("caller's client modified: Timeout = %v", custom.Timeout)
+			}
+		})
+	}
+}
+
+func TestClient_WithHTTPClientNil(t *testing.T) {
+	c := New("", WithHTTPClient(nil))
+	if c.HTTPClient == nil || c.HTTPClient.Timeout != 5*time.Minute {
+		t.Errorf("nil client should keep the default, got %+v", c.HTTPClient)
+	}
+}
+
+func TestClient_NilHTTPClientDoesNotPanic(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	}))
+	defer srv.Close()
+
+	c := New(srv.URL)
+	c.HTTPClient = nil
+	if _, err := c.Health(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestHealth(t *testing.T) {
@@ -364,5 +404,108 @@ func TestAPIError_TruncatesLongBody(t *testing.T) {
 	// Error message should contain the truncation marker.
 	if !strings.HasSuffix(err.Error(), "...") {
 		t.Errorf("expected truncation in error: %s", err.Error())
+	}
+}
+
+func TestAPIError_BodyReadIsCapped(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(502)
+		_, _ = w.Write(bytes.Repeat([]byte("x"), 4*maxErrorBody))
+	}))
+	defer srv.Close()
+
+	_, err := New(srv.URL).Health(context.Background())
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) {
+		t.Fatalf("want *APIError, got %T: %v", err, err)
+	}
+	if len(apiErr.Body) != maxErrorBody {
+		t.Errorf("len(Body) = %d, want %d", len(apiErr.Body), maxErrorBody)
+	}
+}
+
+func TestTruncate_KeepsUTF8Valid(t *testing.T) {
+	// "ä" is two bytes; cutting at an odd offset would split it.
+	s := strings.Repeat("ä", 10)
+	for n := 0; n < len(s); n++ {
+		got := truncate(s, n)
+		if !utf8.ValidString(got) {
+			t.Errorf("truncate(%d) = %q, invalid UTF-8", n, got)
+		}
+		if len(got) > n+len("...") {
+			t.Errorf("truncate(%d) too long: %d bytes", n, len(got))
+		}
+	}
+	if got := truncate("short", 10); got != "short" {
+		t.Errorf("truncate(short) = %q", got)
+	}
+}
+
+// waitGoroutines polls until the goroutine count drops to at most want,
+// giving goroutines that are already exiting time to finish.
+func waitGoroutines(want int) int {
+	deadline := time.Now().Add(2 * time.Second)
+	n := runtime.NumGoroutine()
+	for n > want && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+		n = runtime.NumGoroutine()
+	}
+	return n
+}
+
+// Regression test: the multipart pump goroutine used to start before the
+// request was built, and leaked forever when building it failed.
+func TestMultipart_NoLeakWhenRequestCannotBeBuilt(t *testing.T) {
+	c := New("http://bad\x7fhost") // control character: invalid URL
+	ctx := context.Background()
+	before := runtime.NumGoroutine()
+	for range 10 {
+		if _, err := c.ConvertReader(ctx, strings.NewReader("pdf"), "x.pdf", ConvertOptions{}); err == nil {
+			t.Fatal("ConvertReader: expected error for invalid base URL")
+		}
+		if _, err := c.ChunkHybridFile(ctx, ChunkHybridFileRequest{
+			Files: []File{FileReader{Filename: "x.pdf", Reader: strings.NewReader("pdf")}},
+		}); err == nil {
+			t.Fatal("ChunkHybridFile: expected error for invalid base URL")
+		}
+	}
+	if after := waitGoroutines(before); after > before {
+		t.Errorf("goroutines before=%d after=%d: multipart pump leaked", before, after)
+	}
+}
+
+// endlessReader never runs out of data.
+type endlessReader struct{}
+
+func (endlessReader) Read(p []byte) (int, error) {
+	for i := range p {
+		p[i] = 'x'
+	}
+	return len(p), nil
+}
+
+// The server answers without reading the upload; the call must return and
+// the pump must stop even though the file never ends.
+func TestMultipart_NoLeakOnEarlyServerResponse(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusRequestEntityTooLarge)
+		_, _ = w.Write([]byte("too large"))
+	}))
+	defer srv.Close()
+
+	before := runtime.NumGoroutine()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, err := New(srv.URL).ConvertReader(ctx, endlessReader{}, "x.pdf", ConvertOptions{})
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if ctx.Err() != nil {
+		t.Fatalf("call only returned because of the test deadline: %v", err)
+	}
+	srv.CloseClientConnections()
+	http.DefaultTransport.(*http.Transport).CloseIdleConnections()
+	if after := waitGoroutines(before); after > before {
+		t.Errorf("goroutines before=%d after=%d: multipart pump leaked", before, after)
 	}
 }
